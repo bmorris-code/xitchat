@@ -50,8 +50,7 @@
   },
   "overrides": {
     "serialize-javascript": "^7.0.5",
-    "brace-expansion": "^2.0.3",
-    "tar@6.2.1": "npm:tar@7.5.13"
+    "brace-expansion": "^2.0.3"
   },
   "pnpm": {
     "ignoredBuiltDependencies": [
