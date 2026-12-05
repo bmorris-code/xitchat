@@ -510,7 +510,7 @@ public class BluetoothMeshPlugin extends Plugin {
 
         int maxFrameSize() {
             // ATT payload = MTU - 3 bytes of ATT header. Notifications and writes share this limit.
-            return Math.max(MeshFrames.HEADER_SIZE + 1, mtu - 3);
+            return Math.max(MeshFrames.HEADER_SIZE + MeshFrames.MIN_CHUNK_BYTES, mtu - 3);
         }
 
         void enqueue(OutgoingMessage msg) {
