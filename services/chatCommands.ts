@@ -211,3 +211,11 @@ export function recentSpeakers(
   }
   return out;
 }
+
+/** Contacts the user saved (invite link or safety-number check), as stored by trustStore. */
+export function loadSavedContacts(): SavedContact[] {
+  const list = readJson<{ pubkey?: string; label?: string }[]>('xitchat_trusted_peers_v1', []);
+  return Array.isArray(list)
+    ? list.filter(p => typeof p?.pubkey === 'string').map(p => ({ pubkey: String(p.pubkey), label: p.label }))
+    : [];
+}

@@ -10,6 +10,7 @@ import MediaGallery from './MediaGallery';
 import ForwardModal from './ForwardModal';
 import VerifyPeerModal from './verify-peer-modal';
 import { getGeohashChannelsInstance, GeohashMessage } from '../services/geohashChannels';
+import { parseChatInput, helpText, recentSpeakers, roomPrefs, type ChatCommand } from '../services/chatCommands';
 
 // ── FIX #4: removed unused generateUUID — crypto.randomUUID or Date.now fallback
 // is used inline if needed ──
@@ -36,6 +37,8 @@ interface ChatWindowProps {
   nostrRecipient?: string;
   onAcceptRequest?: (chatId: string) => void;
   onBlockSender?: (chatId: string) => void;
+  /** App-level slash commands (/join, /msg, /nick). Returns a notice to show, or null. */
+  onChatCommand?: (command: ChatCommand, chat: Chat) => Promise<string | null> | string | null;
   onReportSender?: (chatId: string) => void;
 }
 
@@ -55,6 +58,7 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   nostrRecipient,
   onAcceptRequest,
   onBlockSender,
+  onChatCommand,
   onReportSender
 }) => {
   const [chatMessages, setChatMessages] = useState<GeohashMessage[]>([]);
@@ -70,6 +74,10 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [verifyPeerPk, setVerifyPeerPk] = useState<string | null>(null);
   const [verifyPeerLabel, setVerifyPeerLabel] = useState<string | undefined>(undefined);
+  // Output of local slash commands (/help, /who, ...): shown in this chat only, never sent.
+  const [localNotices, setLocalNotices] = useState<Message[]>([]);
+  // Bumped when room mutes / clears change so the filtered list re-renders.
+  const [roomPrefsVersion, setRoomPrefsVersion] = useState(0);
 
   // ── FIX #4: removed uploadProgress Map state — was never rendered,
   // isUploading bool is sufficient to guard the UI ──
@@ -159,6 +167,99 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [chat?.messages, chatMessages, chat?.type]);
+
+  useEffect(() => { setLocalNotices([]); }, [chat?.id]);
+
+  const addNotice = (text: string) => {
+    setLocalNotices(prev => [...prev, {
+      id: `notice-${Date.now()}-${prev.length}`,
+      senderId: 'system',
+      senderHandle: 'system',
+      text,
+      timestamp: Date.now()
+    }]);
+  };
+
+  const chatKind: 'dm' | 'room' | 'bot' =
+    chat?.type === 'room' ? 'room' : chat?.participant?.id === 'xit-bot' ? 'bot' : 'dm';
+
+  // Room messages after local filters: /mute and /clear (this device only).
+  const visibleRoomMessages = useMemo(() => {
+    if (chat?.type !== 'room') return [] as Message[];
+    const clearedAt = roomPrefs.clearedAt(chat.participant.id);
+    return convertGeohashMessages(chatMessages).filter(m =>
+      m.timestamp > clearedAt && !(m.senderId !== 'me' && roomPrefs.isMuted(m.senderId, m.senderHandle))
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatMessages, chat?.type, chat?.participant?.id, roomPrefsVersion]);
+
+  const handleCommand = async (input: string) => {
+    if (!chat) return;
+    const parsed = parseChatInput(input);
+    if (parsed.kind === 'unknown') {
+      addNotice(`unknown command /${parsed.name}. Type /help for the list.`);
+      return;
+    }
+    if (parsed.kind !== 'command') return;
+    const cmd = parsed.command;
+    const target = cmd.args[0];
+
+    switch (cmd.name) {
+      case 'help':
+        addNotice(helpText(chatKind));
+        return;
+      case 'me':
+        if (!cmd.rest) { addNotice('usage: /me action'); return; }
+        await handleSendMessage(`* ${myHandle.replace(/^@/, '')} ${cmd.rest}`);
+        return;
+      case 'who': {
+        if (chatKind !== 'room') { addNotice('/who works in rooms.'); return; }
+        const people = recentSpeakers(visibleRoomMessages);
+        addNotice(people.length ? `recently here (${people.length}):\n${people.join('  ')}` : 'nobody has spoken here yet.');
+        return;
+      }
+      case 'mute':
+      case 'unmute': {
+        if (chatKind !== 'room') { addNotice(`/${cmd.name} works in rooms. In a private chat use /block.`); return; }
+        if (!target) { addNotice(`usage: /${cmd.name} @name`); return; }
+        if (cmd.name === 'mute') {
+          const t = roomPrefs.mute(target);
+          addNotice(t ? `muted ${target}: their room messages are hidden on this device. /unmute ${target} to undo.` : `usage: /mute @name`);
+        } else {
+          addNotice(roomPrefs.unmute(target) ? `unmuted ${target}.` : `${target} was not muted.`);
+        }
+        setRoomPrefsVersion(v => v + 1);
+        return;
+      }
+      case 'clear':
+        if (chatKind === 'room') {
+          roomPrefs.markCleared(chat.participant.id);
+          setRoomPrefsVersion(v => v + 1);
+        } else {
+          onClearChatHistory?.(chat.id);
+        }
+        setLocalNotices([]);
+        addNotice('chat cleared on this device.');
+        return;
+      case 'block':
+        if (chatKind !== 'dm' || !/^[0-9a-f]{64}$/i.test(chat.participant.id)) {
+          addNotice(chatKind === 'room' ? 'in rooms use /mute @name. /block works in private chats.' : 'nothing to block here.');
+          return;
+        }
+        onBlockSender?.(chat.id);
+        return;
+      default: {
+        // /join, /msg, /nick are app-level.
+        if (!onChatCommand) { addNotice(`/${cmd.name} is not available here.`); return; }
+        try {
+          const notice = await onChatCommand(cmd, chat);
+          if (notice) addNotice(notice);
+        } catch (err) {
+          addNotice(`/${cmd.name} failed: ${err instanceof Error ? err.message : 'error'}`);
+        }
+      }
+    }
+  };
 
   const handleSendMessage = async (
     text: string,
@@ -274,7 +375,7 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
       />
 
       <MessageList
-        messages={chat?.type === 'room' ? convertGeohashMessages(chatMessages) : chat?.messages || []}
+        messages={[...(chat?.type === 'room' ? visibleRoomMessages : chat?.messages || []), ...localNotices]}
         chat={chat}
         myHandle={myHandle}
         scrollRef={scrollRef}
@@ -326,6 +427,8 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
       ) : (
       <ChatInput
         onSendMessage={handleSendMessage}
+        onCommand={handleCommand}
+        chatKind={chatKind}
         replyingTo={replyingTo}
         setReplyingTo={setReplyingTo}
         myHandle={myHandle}

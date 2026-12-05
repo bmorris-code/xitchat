@@ -1,6 +1,7 @@
 ﻿import React, { useState, useRef, useEffect } from 'react';
 import { Message } from '../types';
 import { hybridMesh } from '../services/hybridMesh';
+import { parseChatInput, unescapeSlash, commandSuggestions } from '../services/chatCommands';
 
 interface ChatInputProps {
   onSendMessage: (
@@ -27,6 +28,10 @@ interface ChatInputProps {
   videoInputRef: React.RefObject<HTMLInputElement>;
   handleFileChange: (e: React.ChangeEvent<HTMLInputElement>, type: 'image' | 'video') => void;
   emojis: string[];
+  /** Slash commands are handed here and never sent as messages. */
+  onCommand?: (input: string) => void;
+  /** Which commands to suggest. */
+  chatKind?: 'dm' | 'room' | 'bot';
 }
 
 const ChatInput: React.FC<ChatInputProps> = ({
@@ -45,7 +50,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
   imageInputRef,
   videoInputRef,
   handleFileChange,
-  emojis
+  emojis,
+  onCommand,
+  chatKind = 'dm'
 }) => {
   const [inputText, setInputText] = useState('');
   const [showEmojiMenu, setShowEmojiMenu] = useState(false);
@@ -61,6 +68,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setInputText(e.target.value);
+
+    // Typing a command is not "typing a message": don't signal the peer.
+    if (e.target.value.trimStart().startsWith('/') && !e.target.value.trimStart().startsWith('//')) return;
 
     if (!isTyping) {
       setIsTyping(true);
@@ -85,8 +95,18 @@ const ChatInput: React.FC<ChatInputProps> = ({
   // ---------------- Send message ----------------
   const handleSend = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = inputText.trim();
-    if (!text) return;
+    const raw = inputText.trim();
+    if (!raw) return;
+
+    // Slash commands run locally and are never sent.
+    if (onCommand && parseChatInput(raw).kind !== 'text') {
+      onCommand(raw);
+      setInputText('');
+      setIsTyping(false);
+      broadcastTyping(false);
+      return;
+    }
+    const text = unescapeSlash(raw);
 
     onSendMessage(text, {
       replyTo: replyingTo ? { id: replyingTo.id, senderHandle: replyingTo.senderHandle || '', text: replyingTo.text } : undefined,
@@ -155,6 +175,23 @@ const ChatInput: React.FC<ChatInputProps> = ({
             </p>
           </div>
           <button onClick={() => setReplyingTo(null)} className="text-[10px] uppercase font-bold opacity-50 hover:opacity-100 px-2 underline decoration-dotted">cancel</button>
+        </div>
+      )}
+
+      {/* Slash command hints */}
+      {onCommand && commandSuggestions(inputText, chatKind).length > 0 && (
+        <div className="absolute bottom-full left-3 right-3 mb-1 bg-[#0a0a0a] border border-current border-opacity-40 z-50 font-mono text-[11px] shadow-2xl">
+          {commandSuggestions(inputText, chatKind).map(c => (
+            <button
+              key={c.name}
+              type="button"
+              onClick={() => setInputText(`/${c.name} `)}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/10 flex gap-3"
+            >
+              <span className="text-[#00ff41] shrink-0">{c.usage}</span>
+              <span className="opacity-50 truncate">{c.summary}</span>
+            </button>
+          ))}
         </div>
       )}
 

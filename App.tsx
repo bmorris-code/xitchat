@@ -41,6 +41,8 @@ import { defaultRoomsService } from './services/defaultRooms';
 import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/installFlow';
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
 import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
+import { resolveRecipient, roomIdFromName, cleanNick, loadSavedContacts, type ChatCommand } from './services/chatCommands';
+import { nip19 } from 'nostr-tools';
 import GemmaSetupView from './components/GemmaSetupView';
 import {
   GEMMA_MODEL_URL,
@@ -1089,6 +1091,9 @@ const App: React.FC = () => {
     setView('chats');
   };
 
+  // ── /msg: open the chat, then send once it is the active chat ─────────────
+  const pendingCommandSendRef = useRef<{ participantId: string; text: string } | null>(null);
+
   // ── Message requests: accept / block / report ─────────────────────────────
   const handleAcceptRequest = useCallback((chatId: string) => {
     setChats(prev => prev.map(c => {
@@ -1293,6 +1298,16 @@ const App: React.FC = () => {
       }
     }
   }, [activeChatId, myHandle, nostrConnected, nostrPeers, setMessageDeliveryState]);
+
+  // Deliver a /msg body once its chat is active (declared after handleSendMessage).
+  useEffect(() => {
+    const pending = pendingCommandSendRef.current;
+    if (!pending || !activeChatId) return;
+    const active = chats.find(c => c.id === activeChatId);
+    if (active?.participant.id !== pending.participantId) return;
+    pendingCommandSendRef.current = null;
+    void handleSendMessage(pending.text);
+  }, [activeChatId, chats, handleSendMessage]);
 
   const handleDeleteMessage = useCallback(async (messageId: string) => {
     if (!activeChatId) return;
@@ -1659,6 +1674,46 @@ const App: React.FC = () => {
     }
   };
 
+  // ── Slash commands that act across the app (/join, /msg, /nick) ─────────
+  const handleChatCommand = async (cmd: ChatCommand, _chat: Chat): Promise<string | null> => {
+    switch (cmd.name) {
+      case 'join': {
+        const roomId = roomIdFromName(cmd.args[0] || '');
+        if (!roomId) return 'usage: /join #room';
+        await geohashChannels.joinChannel(roomId);
+        handleJoinRoom(roomId);
+        return null;
+      }
+      case 'msg': {
+        const [targetArg, ...words] = cmd.args;
+        const text = words.join(' ').trim();
+        const resolved = resolveRecipient(targetArg || '', loadSavedContacts(), (npub) => {
+          const decoded = nip19.decode(npub);
+          return decoded.type === 'npub' ? String(decoded.data) : null;
+        });
+        if (!resolved.ok) return resolved.error;
+        const label = resolved.label || contactPolicy.contactLabel(resolved.pubkey);
+        handleOpenChat({
+          id: resolved.pubkey,
+          name: label || `Peer ${resolved.pubkey.slice(0, 8)}`,
+          handle: label?.startsWith('@') ? label : `@${(label || resolved.pubkey.slice(0, 8)).replace(/^@/, '')}`,
+          avatar: '/icon-192.png',
+          status: 'Online'
+        });
+        if (text) pendingCommandSendRef.current = { participantId: resolved.pubkey, text };
+        return null;
+      }
+      case 'nick': {
+        const nick = cleanNick(cmd.rest);
+        if (!nick) return 'usage: /nick name (letters, numbers, _; at least 2)';
+        handleHandleChange(nick);
+        return `you are now @${nick}`;
+      }
+      default:
+        return `/${cmd.name} is not available here.`;
+    }
+  };
+
   if (isBooting) {
     return (
       <div className="h-full w-full bg-black flex items-center justify-center p-6 font-mono overflow-hidden">
@@ -1757,6 +1812,7 @@ const App: React.FC = () => {
                 onClose={isMobile ? () => handleChatSelect(null) : undefined}
                 className={isMobile ? 'flex-1' : ''}
                 onAcceptRequest={handleAcceptRequest}
+                onChatCommand={handleChatCommand}
                 onBlockSender={handleBlockSender}
                 onReportSender={handleReportSender}
                 nostrRecipient={activeChat?.participant.id || undefined /* resolved to a verified pubkey in hybridMesh; non-pubkey ids (bots) send nothing */}
