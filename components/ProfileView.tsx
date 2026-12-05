@@ -12,6 +12,7 @@ import { contactPolicy, type ContactEntry } from '../services/contactPolicy';
 import { downloadApk } from '../services/installFlow';
 
 import { localMeshRelay } from '../services/localMeshRelay';
+import { meshService, type MeshServiceStatus } from '../services/meshService';
 
 interface ProfileViewProps {
   myHandle: string;
@@ -205,6 +206,22 @@ const ProfileView: React.FC<ProfileViewProps> = ({
     }, 2000); // Debounce Nostr updates
     return () => clearTimeout(timeoutId);
   }, [myHandle, myAvatar, myMood, theme, uplinkCore]);
+
+  // Background mesh (Android foreground service) — hidden on web/iOS
+  const bgMeshSupported = meshService.isSupported();
+  const [bgMesh, setBgMesh] = useState<MeshServiceStatus | null>(null);
+  useEffect(() => {
+    if (!bgMeshSupported) return;
+    let alive = true;
+    const refresh = () => meshService.status().then(st => { if (alive) setBgMesh(st); });
+    refresh();
+    const id = setInterval(refresh, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, [bgMeshSupported]);
+  const handleBgMeshToggle = async (on: boolean) => {
+    const st = on ? await meshService.start() : await meshService.stop();
+    setBgMesh({ ...st, enabled: on });
+  };
 
   // TOR toggle handler
   const handleTorToggle = async (enabled: boolean) => {
@@ -581,6 +598,29 @@ const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
             <p className="text-[10px] opacity-40">When on, photos and videos only load when you tap them.</p>
           </div>
+
+          {/* Background mesh (Android only) */}
+          {bgMeshSupported && (
+            <div className="space-y-4">
+              <h4 className="text-[10px] font-bold opacity-40 uppercase tracking-[0.2em] text-current">keep mesh running in background</h4>
+              <div className="flex gap-3">
+                {([true, false] as const).map(on => (
+                  <button
+                    key={String(on)}
+                    onClick={() => { handleBgMeshToggle(on); }}
+                    aria-pressed={(bgMesh?.enabled ?? true) === on}
+                    className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all ${(bgMesh?.enabled ?? true) === on ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'}`}
+                  >
+                    {on ? 'background on' : 'background off'}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] opacity-40">
+                Keeps Bluetooth and Wi-Fi Direct connected with the screen off so nearby messages still arrive. Shows a quiet notification while running.
+                {bgMesh?.running ? ` Active · ${bgMesh.nearby} nearby${bgMesh.waiting ? ` · ${bgMesh.waiting} waiting` : ''}.` : ''}
+              </p>
+            </div>
+          )}
 
           {/* Proof of Work Section */}
           < div className="space-y-4" >
