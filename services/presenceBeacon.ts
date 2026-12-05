@@ -1,6 +1,7 @@
 // Presence Beacon Service - Mobile Mesh Discovery Layer
 // Short-lived, transport-agnostic, mobile-safe presence coordination
 
+import { myHandleRaw } from './displayName';
 import { nodeRoleService, NodeRole } from './nodeRoles';
 import { identityService } from './identityService';
 import { nostrService } from './nostrService';
@@ -256,7 +257,7 @@ class PresenceBeaconService {
       if (this.isInitialized) return true;
 
       const name = userInfo?.name || localStorage.getItem('xitchat_name') || 'Anonymous';
-      const handle = userInfo?.handle || localStorage.getItem('xitchat_handle') || 'anon';
+      const handle = userInfo?.handle || myHandleRaw();
       // Always the app's single identity (never a random placeholder key).
       await identityService.init().catch(() => {});
       const pubkey = identityService.getPublicKeySync() ||

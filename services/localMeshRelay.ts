@@ -7,6 +7,7 @@
 // without internet — BLE/WiFi Direct are Android-only APIs that
 // browsers cannot use.
 // ═══════════════════════════════════════════════════════════════════
+import { myHandleRaw } from './displayName';
 
 export interface RelayPeer {
   id: string;
@@ -228,7 +229,7 @@ class LocalMeshRelayService {
 
   private announceIdentity() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const handle = localStorage.getItem('xitchat_handle') || 'anon';
+    const handle = myHandleRaw();
     const name = localStorage.getItem('xitchat_name') || handle;
     this.ws.send(JSON.stringify({
       type: 'relay_identity',
@@ -242,7 +243,7 @@ class LocalMeshRelayService {
   async sendMessage(content: string): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
 
-    const handle = localStorage.getItem('xitchat_handle') || 'anon';
+    const handle = myHandleRaw();
     const name = localStorage.getItem('xitchat_name') || handle;
 
     const payload = JSON.stringify({

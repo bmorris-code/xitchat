@@ -5,6 +5,7 @@
  */
 import { Chat, Message } from '../types';
 import { contactPolicy } from './contactPolicy';
+import { displayHandle } from './displayName';
 
 const STORAGE_KEY = 'xitchat_chats_v2';
 const MAX_MESSAGES_PER_CHAT = 200;
@@ -72,6 +73,10 @@ export const loadPersistedChats = (): Chat[] | null => {
       .filter(c => !contactPolicy.isBlocked(c.participant.id))
       // Chats saved before message requests existed: a private chat with a
       // key the user never added and never wrote to is a request.
+      // Old chats may carry "@anon"/"@symbolic"; show the contact name or @user<key>.
+      .map(c => (c.type === 'private' && /^[0-9a-f]{64}$/i.test(c.participant.id)
+        ? { ...c, participant: { ...c.participant, handle: displayHandle(c.participant.id, c.participant.handle) } }
+        : c))
       .map(c => {
         if (c.isRequest !== undefined || c.type !== 'private') return c;
         const isPubkeyChat = /^[0-9a-f]{64}$/i.test(c.participant.id);
