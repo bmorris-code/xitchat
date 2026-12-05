@@ -298,23 +298,6 @@ class RealtimeRadarService {
     if (savedHandle) this.myHandle = `@${savedHandle}`;
   }
 
-  private encodeGeohash(lat: number, lng: number, precision: number): string {
-    let geohash = '';
-    let latMin = -90, latMax = 90;
-    let lngMin = -180, lngMax = 180;
-
-    for (let i = 0; i < precision; i++) {
-      const latMid = (latMin + latMax) / 2;
-      const lngMid = (lngMin + lngMax) / 2;
-      geohash += lat >= latMid ? '1' : '0';
-      if (lat >= latMid) latMin = latMid; else latMax = latMid;
-      geohash += lng >= lngMid ? '1' : '0';
-      if (lng >= lngMid) lngMin = lngMid; else lngMax = lngMid;
-    }
-
-    return geohash;
-  }
-
   private addOrUpdatePeer(peerData: any, transport: RadarPeer['connectionType']) {
     const id = peerData.pubkey || peerData.id;
     if (!id) return;
