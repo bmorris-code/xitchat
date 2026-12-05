@@ -109,22 +109,8 @@ class MeshPermissionsService {
   }
 
   private broadcastPermissionUpdate() {
-    const message = {
-      type: 'permission_update',
-      payload: this.myPermissions,
-      timestamp: Date.now()
-    };
-
-    // 1. Broadcast to local mesh
-    const peers = bluetoothMesh.getPeers();
-    for (const peer of peers) {
-      bluetoothMesh.sendMessage(peer.id, JSON.stringify(message));
-    }
-
-    // 2. Broadcast to Nostr (cross-device sync)
-    void nostrService.broadcastMessage(JSON.stringify(message)).catch((error) => {
-      console.debug('Permission sync over Nostr skipped:', error);
-    });
+    // Permissions are enforced locally and never published: a public broadcast
+    // would reveal who this user trusts, and no peer consumes it.
   }
 
   // GRANT PERMISSIONS TO SPECIFIC USER
