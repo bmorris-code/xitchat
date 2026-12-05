@@ -1400,6 +1400,15 @@ class HybridMeshService {
             });
             return;
           }
+          // A complete, independently signed Nostr event (gallery post, trade
+          // listing) carried over the local mesh. Its own signature is checked
+          // here; the author is the event's pubkey, not the mesh sender.
+          if (inner.type === 'signed_event' && inner.event && typeof inner.event === 'object') {
+            if (verifySignedEvent(inner.event)) {
+              window.dispatchEvent(new CustomEvent('meshSignedEvent', { detail: inner.event }));
+            }
+            return;
+          }
           if (typeof inner.type === 'string') {
             // Do not treat control packets as user chat messages.
             return;
