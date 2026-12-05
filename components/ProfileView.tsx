@@ -28,9 +28,11 @@ interface ProfileViewProps {
   installPrompt?: any;
   isInstalled?: boolean;
   onInstallApp?: () => void;
+  onMessagePeer?: (peer: VerifiedPeer) => void;
 }
 
 const ProfileView: React.FC<ProfileViewProps> = ({
+  onMessagePeer,
   myHandle,
   setMyHandle,
   myAvatar,
@@ -392,6 +394,15 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                         verified: {new Date(peer.verifiedAt).toLocaleDateString()}
                       </p>
                     </div>
+                    <div className="flex gap-2 shrink-0">
+                    {onMessagePeer && (
+                      <button
+                        onClick={() => onMessagePeer(peer)}
+                        className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold"
+                      >
+                        message
+                      </button>
+                    )}
                     <button
                       onClick={async () => {
                         if (!confirm('Remove verification for this peer?')) return;
@@ -402,6 +413,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                     >
                       remove
                     </button>
+                    </div>
                   </div>
                 ))
               )}

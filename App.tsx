@@ -1052,19 +1052,11 @@ const App: React.FC = () => {
 
   const handleOpenChat = (user: User) => {
     setSelectedUser(null);
-    const targetHandle = normalizePeerToken(user.handle);
-    const existingById = chats.find(c => c.participant.id === user.id);
-    const existingByHandle = chats.find(c => normalizePeerToken(c.participant.handle) === targetHandle);
-    const existing = existingById || existingByHandle;
+    // Chats are keyed by the verified identity (pubkey) only. A matching handle
+    // never merges or re-binds a chat: handles are self-chosen display names.
+    const existing = chats.find(c => c.participant.id === user.id);
 
     if (existing) {
-      if (existing.participant.id !== user.id) {
-        setChats(prev => prev.map(c =>
-          c.id === existing.id
-            ? { ...c, participant: { ...c.participant, id: user.id, name: user.name, handle: user.handle } }
-            : c
-        ));
-      }
       setActiveChatId(existing.id);
       setChats(prev => prev.map(c => c.id === existing.id ? { ...c, unreadCount: 0 } : c));
     } else {
@@ -1723,6 +1715,13 @@ const App: React.FC = () => {
             onWipe={handleWipeNode} onSOS={triggerSOS} onClose={() => setView('chats')}
             onUplinkCoreChange={handleUplinkCoreChange}
             installPrompt={installPrompt} isInstalled={isInstalled} onInstallApp={handleInstallApp}
+            onMessagePeer={(peer) => handleOpenChat({
+              id: peer.pubkey,
+              name: peer.label || `Peer ${peer.pubkey.slice(0, 8)}`,
+              handle: peer.label?.startsWith('@') ? peer.label : `@${peer.pubkey.slice(0, 8)}`,
+              avatar: '/icon-192.png',
+              status: 'Online'
+            })}
           />
         )}
 
