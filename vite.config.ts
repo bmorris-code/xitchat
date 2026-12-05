@@ -3,14 +3,29 @@ import { defineConfig, loadEnv, type UserConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
+// Production builds get a strict script-src: no inline scripts, no eval.
+// (Dev keeps 'unsafe-inline' because Vite/React refresh inject an inline preamble.)
+const strictCspInProduction = () => ({
+  name: 'xitchat-strict-csp',
+  apply: 'build' as const,
+  transformIndexHtml(html: string) {
+    return html.replace("script-src 'self' 'unsafe-inline';", "script-src 'self';");
+  }
+});
+
 export default defineConfig(({ mode }: { mode: string }): UserConfig => {
   const env = loadEnv(mode, process.cwd(), '');
   const isMobile = process.env.IS_MOBILE === 'true';
 
   return {
-    esbuild: {
-      drop: [],
-    },
+    esbuild: mode === 'production'
+      ? {
+          // Strip chatty logs (they can contain message metadata) from release
+          // builds; keep console.warn/error for diagnostics.
+          drop: ['debugger'],
+          pure: ['console.log', 'console.debug', 'console.info', 'console.trace'],
+        }
+      : { drop: [] },
     base: env.VITE_BASE_URL || (isMobile ? './' : '/'),
 
     server: {
@@ -24,6 +39,7 @@ export default defineConfig(({ mode }: { mode: string }): UserConfig => {
     },
     plugins: [
       react(),
+      strictCspInProduction(),
 
       VitePWA({
         registerType: 'autoUpdate',

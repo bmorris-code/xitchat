@@ -50,9 +50,9 @@ class RealPOWService {
   private workerCount: number;
 
   constructor() {
-    this.workerCount = navigator.hardwareConcurrency || 4;
-    // Temporarily disable POW to prevent BigInt errors
-    this.isEnabled = true;
+    // Cap workers: PoW must never pin every core on a phone.
+    this.workerCount = Math.min(2, navigator.hardwareConcurrency || 1);
+    this.isEnabled = false; // off by default; only the user can turn it on
     this.loadSettings();
   }
 
@@ -61,12 +61,11 @@ class RealPOWService {
       const saved = localStorage.getItem('pow_settings');
       if (saved) {
         const settings = JSON.parse(saved);
-        // Enable POW
-        this.isEnabled = true;
+        // Respect the saved choice, but never auto-start mining on launch:
+        // the user starts it explicitly from the UI each session.
+        this.isEnabled = false;
+        void settings.enabled;
         this.stats.currentDifficulty = settings.difficulty || 1;
-        if (this.isEnabled) {
-          this.startPOW();
-        }
       }
     } catch (error) {
       console.error('Failed to load POW settings:', error);

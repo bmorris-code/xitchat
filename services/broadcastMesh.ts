@@ -40,7 +40,6 @@ class BroadcastMeshService {
   private nostrUnsub: (() => void) | null = null;
 
   // ── FIX #3: counter to throttle Nostr announces to every 60s ──
-  private nostrAnnounceCounter = 0;
 
   private fallbackHandle(id: string): string {
     return `@${(id || 'peer').replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'peer'}`;
@@ -161,34 +160,12 @@ class BroadcastMeshService {
     }
   }
 
-  private async announcePresenceNostr() {
-    const discoveryData = { name: this.myName, handle: this.myHandle, timestamp: Date.now() };
-    const message: BroadcastMessage = {
-      id: this.generateMessageId(),
-      from: this.myId,
-      to: 'broadcast',
-      content: safeJsonStringify(discoveryData),
-      timestamp: Date.now(),
-      type: 'discovery',
-      encrypted: false
-    };
-    const messageData = safeJsonStringify(message);
-    try {
-      if (nostrService.isConnected()) {
-        await nostrService.broadcastMessage(`${this.nostrPrefix}${messageData}`);
-      }
-    } catch {}
-  }
-
   private startHeartbeat() {
     if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
     this.heartbeatInterval = setInterval(() => {
-      // ── FIX #3: local announce every 15s, Nostr every 60s ──
+      // Same-device announce only. Presence is never posted as a public
+      // kind:1 note: that would be a signed, permanent "online" log.
       this.announcePresenceLocal();
-      this.nostrAnnounceCounter++;
-      if (this.nostrAnnounceCounter % 4 === 0) {
-        this.announcePresenceNostr();
-      }
       this.cleanupPeers();
     }, 15000);
   }
@@ -210,12 +187,9 @@ class BroadcastMeshService {
       try { this.broadcastChannel.postMessage(messageData); } catch {}
     }
 
-    // 2. Send via Nostr (cross-device) — fire and forget
-    try {
-      if (nostrService.isConnected()) {
-        await nostrService.broadcastMessage(`${this.nostrPrefix}${messageData}`);
-      }
-    } catch {}
+    // 2. No Nostr mirror: this transport is same-device only (BroadcastChannel).
+    //    Cross-device delivery is the hybrid mesh router's job, which only
+    //    sends signed/encrypted frames and never publishes private content.
 
     // ── FIX #2: removed localStorage fallback — it blocked the main thread
     // and provided no benefit over BroadcastChannel for same-device ──

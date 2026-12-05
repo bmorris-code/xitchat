@@ -6,7 +6,6 @@ import { hybridMesh } from '../services/hybridMesh';
 import { nostrService } from '../services/nostrService';
 import { bluetoothMesh } from '../services/bluetoothMesh';
 import { hybridAI } from '../services/hybridAI';
-import { encryptionService } from '../services/encryptionService';
 import VerifyPeerModal from './verify-peer-modal';
 import { trustStore } from '../services/trustStore';
 
@@ -75,9 +74,9 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                 const peer = peers.find(p => p.id === chat.participant.id || p.publicKey === chat.participant.id);
                 setIsPeerOnline(peer?.isConnected || false);
 
-                // Check for E2EE keys
-                const hasKeys = encryptionService.hasUserKeys(chat.participant.id);
-                setHasE2EEKeys(hasKeys);
+                // Private chats are end-to-end encrypted (NIP-17) whenever the
+                // contact has a verified pubkey; otherwise we refuse to send.
+                setHasE2EEKeys(chat.type === 'private' && !!hybridMesh.resolvePubkey(chat.participant.id));
 
                 // Check verification status from last incoming signed message.
                 const lastIncoming = [...(chat.messages || [])].reverse().find(m => m.senderId !== 'me' && !!(m as any).signerPk);
@@ -116,11 +115,6 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
             rxUnsub();
         };
     }, [chat.participant.id]);
-
-    const handleTorToggle = () => {
-        if (torStatus?.connected) torService.disableTor();
-        else torService.enableTor();
-    };
 
     const handlePowToggle = () => {
         if (powStats?.enabled) powService.disablePOW();
@@ -173,20 +167,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                     </div>
                 </div>
 
-                {/* TOR Status */}
-                <div className="flex items-center gap-1">
-                    <button
-                        onClick={handleTorToggle}
-                        className={`flex items-center justify-center w-6 h-6 sm:w-auto sm:px-2 sm:py-1 rounded text-[8px] font-bold uppercase tracking-widest transition-all ${torStatus?.connected
-                            ? 'bg-green-500/20 text-green-400 border border-green-500/50'
-                            : 'bg-red-500/20 text-red-400 border border-red-500/50'
-                            }`}
-                        title={torStatus?.connected ? 'TOR Connected' : 'TOR Disconnected'}
-                    >
-                        <i className="fa-solid fa-shield-halved text-[8px] sm:text-xs"></i>
-                        <span className="hidden md:inline ml-1">TOR</span>
-                    </button>
-                </div>
+                {/* TOR toggle removed: the previous "Tor" layer did not provide onion
+                    routing or IP anonymity, so offering it was misleading. */}
 
                 {/* POW Status */}
                 <div className="flex items-center gap-1">

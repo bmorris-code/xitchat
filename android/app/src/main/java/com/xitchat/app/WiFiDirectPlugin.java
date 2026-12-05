@@ -24,16 +24,22 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @CapacitorPlugin(
     name = "WiFiDirect",
@@ -47,19 +53,28 @@ import java.util.List;
 public class WiFiDirectPlugin extends Plugin {
     private static final String TAG = "WiFiDirectPlugin";
     private static final int SERVER_PORT = 8888;
+
+    // Framing: every message is a 4-byte big-endian length followed by that many UTF-8 bytes.
+    private static final int MAX_FRAME_BYTES = 1024 * 1024;      // 1 MB
+    private static final int MAX_CONNECTIONS = 8;                 // concurrent sockets (in + out)
+    private static final int IDLE_TIMEOUT_MS = 5 * 60 * 1000;     // close sockets idle for 5 min
+    private static final int CONNECT_TIMEOUT_MS = 5000;
     
     private WifiP2pManager wifiP2pManager;
     private WifiP2pManager.Channel channel;
     private BroadcastReceiver receiver;
     private IntentFilter intentFilter;
     
-    private List<WifiP2pDevice> peers = new ArrayList<>();
-    private boolean isDiscovering = false;
-    private ServerSocket serverSocket;
-    private Socket clientSocket;
-    private String currentGroupOwnerAddress;
-    private String lastClientAddress;
-    private boolean isGroupOwner = false;
+    private final List<WifiP2pDevice> peers = new CopyOnWriteArrayList<>();
+    private volatile boolean isDiscovering = false;
+    private volatile ServerSocket serverSocket;
+    // One live socket per remote IP, whichever side opened it. Both directions use the same framing,
+    // and every socket has a reader thread, so a reply can come back over the connection that was opened.
+    private final Map<String, PeerConnection> connections = new ConcurrentHashMap<>();
+    private final AtomicInteger connectionCount = new AtomicInteger(0);
+    private volatile String currentGroupOwnerAddress;
+    private volatile String lastClientAddress;
+    private volatile boolean isGroupOwner = false;
 
     @Override
     public void load() {
@@ -237,47 +252,267 @@ public class WiFiDirectPlugin extends Plugin {
     public void sendMessage(PluginCall call) {
         String message = call.getString("message");
         String targetAddress = call.getString("targetAddress");
-        
+
         if (message == null) {
             call.reject("Missing message");
             return;
         }
-        
+        final byte[] body = message.getBytes(StandardCharsets.UTF_8);
+        if (body.length > MAX_FRAME_BYTES) {
+            call.reject("Message too large (" + body.length + " bytes, max " + MAX_FRAME_BYTES + ")");
+            return;
+        }
+
         new Thread(() -> {
-            try {
-                String resolvedTarget = targetAddress;
-                if (resolvedTarget == null || !isLikelyIpAddress(resolvedTarget)) {
-                    if (isGroupOwner && lastClientAddress != null) {
-                        resolvedTarget = lastClientAddress;
-                    } else if (currentGroupOwnerAddress != null) {
-                        resolvedTarget = currentGroupOwnerAddress;
-                    }
+            String resolvedTarget = targetAddress;
+            if (resolvedTarget == null || !isLikelyIpAddress(resolvedTarget)) {
+                if (isGroupOwner && lastClientAddress != null) {
+                    resolvedTarget = lastClientAddress;
+                } else if (currentGroupOwnerAddress != null) {
+                    resolvedTarget = currentGroupOwnerAddress;
                 }
-
-                if (resolvedTarget == null || !isLikelyIpAddress(resolvedTarget)) {
-                    call.reject("No connected peer IP available");
-                    return;
-                }
-
-                if (clientSocket == null || !clientSocket.isConnected()) {
-                    // Connect to peer
-                    clientSocket = new Socket();
-                    clientSocket.connect(new InetSocketAddress(resolvedTarget, SERVER_PORT), 5000);
-                }
-                
-                OutputStream outputStream = clientSocket.getOutputStream();
-                outputStream.write(message.getBytes(StandardCharsets.UTF_8));
-                outputStream.flush();
-                
-                JSObject ret = new JSObject();
-                ret.put("success", true);
-                call.resolve(ret);
-                
-            } catch (IOException e) {
-                Log.e(TAG, "Failed to send message", e);
-                call.reject("Failed to send message: " + e.getMessage());
             }
+
+            if (resolvedTarget == null || !isLikelyIpAddress(resolvedTarget)) {
+                call.reject("No connected peer IP available");
+                return;
+            }
+
+            // The call resolves only after the whole frame is written and flushed on a live, non-retired
+            // socket. If the socket was retired by the glare tie-break, the frame is re-sent on the
+            // surviving connection (it was never written to the retired one). A dead socket gets one
+            // retry on a fresh connection.
+            int failures = 0;
+            IOException lastError = null;
+            for (int attempt = 0; attempt < 4 && failures < 2; attempt++) {
+                PeerConnection conn = null;
+                try {
+                    conn = getOrOpenConnection(resolvedTarget);
+                    conn.send(body);
+                    JSObject ret = new JSObject();
+                    ret.put("success", true);
+                    call.resolve(ret);
+                    return;
+                } catch (ConnectionRetiredException e) {
+                    lastError = e; // requeue on the surviving connection; never close a retired socket abruptly
+                } catch (IOException e) {
+                    lastError = e;
+                    failures++;
+                    if (conn != null) conn.close();
+                }
+            }
+            Log.e(TAG, "Failed to send " + body.length + " bytes to " + resolvedTarget
+                + (lastError != null ? ": " + lastError.getMessage() : ""));
+            call.reject("Failed to send message: " + (lastError != null ? lastError.getMessage() : "unknown error"));
         }).start();
+    }
+
+    private PeerConnection getOrOpenConnection(String address) throws IOException {
+        PeerConnection existing = connections.get(address);
+        if (existing != null && existing.isUsable()) return existing;
+
+        if (connectionCount.get() >= MAX_CONNECTIONS) {
+            throw new IOException("Too many open connections");
+        }
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress(address, SERVER_PORT), CONNECT_TIMEOUT_MS);
+        PeerConnection conn = registerConnection(address, socket, true);
+        if (conn == null) throw new IOException("Too many open connections");
+        return conn;
+    }
+
+    /**
+     * Registers a socket (inbound or outbound), starts its reader, and returns the connection that
+     * should carry sends to this address. Returns null if over the cap.
+     *
+     * Glare: if both phones connect to each other at once, there are two sockets for one peer. Both
+     * sides keep the same one: the socket opened by the phone with the lower IP address. The other is
+     * retired gracefully (output shut down after a flush, reader kept running until the peer's EOF),
+     * so frames already written on it are still delivered and nothing is cut off by a reset.
+     */
+    private PeerConnection registerConnection(String address, Socket socket, boolean outbound) {
+        if (connectionCount.incrementAndGet() > MAX_CONNECTIONS) {
+            connectionCount.decrementAndGet();
+            try { socket.close(); } catch (IOException ignored) {}
+            Log.w(TAG, "Connection cap reached, refusing " + address);
+            return null;
+        }
+        PeerConnection conn;
+        try {
+            conn = new PeerConnection(address, socket, outbound);
+        } catch (IOException e) {
+            connectionCount.decrementAndGet();
+            try { socket.close(); } catch (IOException ignored) {}
+            return null;
+        }
+
+        PeerConnection keep;
+        PeerConnection retire = null;
+        synchronized (connections) {
+            PeerConnection existing = connections.get(address);
+            if (existing != null && existing.isUsable() && existing.outbound != conn.outbound
+                    && !conn.preferredOver(existing)) {
+                keep = existing;      // glare: the existing socket wins on both phones
+                retire = conn;
+            } else {
+                connections.put(address, conn);
+                keep = conn;          // new socket wins (glare tie-break, or it replaces a stale one)
+                if (existing != null && existing != conn) retire = existing;
+            }
+        }
+        conn.startReader();
+        if (retire != null) {
+            Log.d(TAG, "Retiring duplicate connection to " + address + " (outbound=" + retire.outbound + ")");
+            retire.retire();
+        }
+        return keep;
+    }
+
+    /** Thrown when a send hits a connection retired by the glare tie-break; the caller re-sends elsewhere. */
+    private static final class ConnectionRetiredException extends IOException {
+        ConnectionRetiredException(String address) { super("Connection to " + address + " was retired"); }
+    }
+
+    /** IPv4 as an unsigned number for ordering; -1 if not dotted IPv4. */
+    private static long ipv4ToLong(String ip) {
+        if (ip == null) return -1;
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return -1;
+        long v = 0;
+        try {
+            for (String part : parts) {
+                int octet = Integer.parseInt(part);
+                if (octet < 0 || octet > 255) return -1;
+                v = (v << 8) | octet;
+            }
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+        return v;
+    }
+
+    /** Deterministic order both phones agree on: numeric IPv4 when possible, else string order. */
+    private static int compareAddresses(String a, String b) {
+        long la = ipv4ToLong(a), lb = ipv4ToLong(b);
+        if (la >= 0 && lb >= 0) return Long.compare(la, lb);
+        return String.valueOf(a).compareTo(String.valueOf(b));
+    }
+
+    /**
+     * A framed, bidirectional connection to one peer.
+     * Wire format: [4-byte big-endian length N][N bytes UTF-8 message], repeated.
+     * Authentication is NOT done here: the JS layer signs every payload (Nostr-style signed events)
+     * and verifies the sender, so this transport only enforces size, count and idle limits.
+     */
+    private final class PeerConnection {
+        final String address;
+        final Socket socket;
+        final DataInputStream in;
+        final DataOutputStream out;
+        final boolean outbound;          // true if this phone opened the socket
+        final String initiatorAddress;   // IP of the phone that opened it
+        final String responderAddress;   // IP of the phone that accepted it
+        private volatile boolean closed = false;
+        private volatile boolean retired = false;
+
+        PeerConnection(String address, Socket socket, boolean outbound) throws IOException {
+            this.address = address;
+            this.socket = socket;
+            this.outbound = outbound;
+            String local = socket.getLocalAddress() != null ? socket.getLocalAddress().getHostAddress() : "";
+            this.initiatorAddress = outbound ? local : address;
+            this.responderAddress = outbound ? address : local;
+            socket.setSoTimeout(IDLE_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
+            this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            this.out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+        }
+
+        boolean isOpen() {
+            return !closed && socket.isConnected() && !socket.isClosed();
+        }
+
+        /** Open and not retired: may carry new sends. */
+        boolean isUsable() {
+            return isOpen() && !retired;
+        }
+
+        /** True if this socket wins the glare tie-break: it was opened by the lower-addressed phone. */
+        boolean preferredOver(PeerConnection other) {
+            return compareAddresses(initiatorAddress, responderAddress) < 0
+                && compareAddresses(other.initiatorAddress, other.responderAddress) > 0;
+        }
+
+        void send(byte[] body) throws IOException {
+            synchronized (out) {
+                if (retired) throw new ConnectionRetiredException(address);
+                if (closed) throw new IOException("Connection to " + address + " is closed");
+                out.writeInt(body.length);
+                out.write(body);
+                out.flush();
+            }
+        }
+
+        /**
+         * Stops new sends and half-closes: everything already written is flushed and followed by a FIN,
+         * and the reader keeps draining until the peer's EOF, then the socket closes normally.
+         */
+        void retire() {
+            synchronized (out) {
+                if (retired || closed) return;
+                retired = true;
+                try {
+                    out.flush();
+                    socket.shutdownOutput();
+                    socket.setSoTimeout(30_000); // don't linger if the peer never closes its side
+                } catch (IOException e) {
+                    Log.d(TAG, "Retire of " + address + " failed: " + e.getMessage());
+                }
+            }
+        }
+
+        void startReader() {
+            Thread t = new Thread(this::readLoop, "WiFiDirect-reader-" + address);
+            t.setDaemon(true);
+            t.start();
+        }
+
+        private void readLoop() {
+            try {
+                while (isOpen()) {
+                    int length = in.readInt();
+                    if (length < 0 || length > MAX_FRAME_BYTES) {
+                        Log.w(TAG, "Invalid frame length " + length + " from " + address + "; closing");
+                        break;
+                    }
+                    byte[] body = new byte[length];
+                    in.readFully(body);
+
+                    JSObject ret = new JSObject();
+                    ret.put("message", new String(body, StandardCharsets.UTF_8));
+                    ret.put("from", address);
+                    notifyListeners("messageReceived", ret);
+                    Log.d(TAG, "Received " + length + " bytes from " + address);
+                }
+            } catch (SocketTimeoutException e) {
+                Log.d(TAG, "Idle timeout, closing connection to " + address);
+            } catch (EOFException e) {
+                Log.d(TAG, "Peer closed connection: " + address);
+            } catch (IOException e) {
+                if (!closed) Log.w(TAG, "Connection error with " + address + ": " + e.getMessage());
+            } finally {
+                close();
+            }
+        }
+
+        synchronized void close() {
+            if (closed) return;
+            closed = true;
+            connections.remove(address, this);
+            connectionCount.decrementAndGet();
+            try { socket.close(); } catch (IOException ignored) {}
+        }
     }
 
     private boolean isLikelyIpAddress(String value) {
@@ -296,25 +531,32 @@ public class WiFiDirectPlugin extends Plugin {
         }
 
         new Thread(() -> {
+            ServerSocket server;
             try {
-                serverSocket = new ServerSocket(SERVER_PORT);
+                server = new ServerSocket(SERVER_PORT);
+                server.setReuseAddress(true);
+                serverSocket = server;
                 Log.d(TAG, "Server started on port " + SERVER_PORT);
-                
-                JSObject ret = new JSObject();
-                ret.put("success", true);
-                ret.put("port", SERVER_PORT);
-                call.resolve(ret);
-                
-                while (!serverSocket.isClosed()) {
-                    Socket client = serverSocket.accept();
-                    handleClient(client);
-                }
-                
             } catch (IOException e) {
                 Log.e(TAG, "Server error", e);
                 call.reject("Server error: " + e.getMessage());
+                return;
             }
-        }).start();
+
+            JSObject ret = new JSObject();
+            ret.put("success", true);
+            ret.put("port", SERVER_PORT);
+            call.resolve(ret);
+
+            while (!server.isClosed()) {
+                try {
+                    Socket client = server.accept();
+                    handleClient(client);
+                } catch (IOException e) {
+                    if (!server.isClosed()) Log.w(TAG, "Accept failed: " + e.getMessage());
+                }
+            }
+        }, "WiFiDirect-server").start();
     }
 
     @PluginMethod
@@ -335,30 +577,14 @@ public class WiFiDirectPlugin extends Plugin {
     }
 
     private void handleClient(Socket client) {
-        new Thread(() -> {
-            try {
-                if (client.getInetAddress() != null) {
-                    lastClientAddress = client.getInetAddress().getHostAddress();
-                }
-                InputStream inputStream = client.getInputStream();
-                byte[] buffer = new byte[1024];
-                int bytesRead;
-                
-                while ((bytesRead = inputStream.read(buffer)) != -1) {
-                    String message = new String(buffer, 0, bytesRead, StandardCharsets.UTF_8);
-                    
-                    JSObject ret = new JSObject();
-                    ret.put("message", message);
-                    ret.put("from", client.getInetAddress().getHostAddress());
-                    notifyListeners("messageReceived", ret);
-                    
-                    Log.d(TAG, "Received message: " + message);
-                }
-                
-            } catch (IOException e) {
-                Log.e(TAG, "Error handling client", e);
-            }
-        }).start();
+        String address = client.getInetAddress() != null ? client.getInetAddress().getHostAddress() : null;
+        if (address == null) {
+            try { client.close(); } catch (IOException ignored) {}
+            return;
+        }
+        lastClientAddress = address;
+        // Reader thread is started by registerConnection; it enforces length, count and idle limits.
+        registerConnection(address, client, false);
     }
 
     private boolean checkPermissions() {
@@ -446,12 +672,9 @@ public class WiFiDirectPlugin extends Plugin {
             }
         }
         
-        if (clientSocket != null && !clientSocket.isClosed()) {
-            try {
-                clientSocket.close();
-            } catch (IOException e) {
-                Log.e(TAG, "Error closing client socket", e);
-            }
+        for (PeerConnection conn : connections.values()) {
+            conn.close();
         }
+        connections.clear();
     }
 }

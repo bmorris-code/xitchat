@@ -37,15 +37,23 @@ async function getFromStore<T>(key: string): Promise<T | null> {
   }
 }
 
-async function putInStore<T>(key: string, value: T): Promise<void> {
+/** Inserts only if the key is absent. Resolves false if another tab won the race. */
+async function addIfAbsent<T>(key: string, value: T): Promise<boolean> {
   const db = await openDb();
   try {
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<boolean>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.put(value as any, key);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      const req = store.add(value as any, key);
+      req.onsuccess = () => resolve(true);
+      req.onerror = (event) => {
+        if (req.error?.name === 'ConstraintError') {
+          event.preventDefault(); // keep the transaction from aborting noisily
+          resolve(false);
+        } else {
+          reject(req.error);
+        }
+      };
     });
   } finally {
     db.close();
@@ -70,7 +78,10 @@ export async function getOrCreateDeviceMasterKey(): Promise<CryptoKey> {
     ['encrypt', 'decrypt']
   );
 
-  await putInStore(MASTER_KEY_ID, created);
-  return created;
+  // add() never overwrites: if two tabs race on first run, exactly one key is
+  // stored and both tabs read back and use that one.
+  await addIfAbsent(MASTER_KEY_ID, created);
+  const stored = await getFromStore<CryptoKey>(MASTER_KEY_ID);
+  if (!stored) throw new Error('Device master key could not be stored');
+  return stored;
 }
-

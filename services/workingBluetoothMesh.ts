@@ -41,7 +41,6 @@ export interface WorkingMeshNode {
 class WorkingBluetoothMeshService {
   private peers: Map<string, WorkingMeshNode> = new Map();
   private nativeConnectedDeviceIds: Set<string> = new Set();
-  private macToPubkey: Map<string, string> = new Map();
   private isConnected = false;
   private listeners: { [key: string]: ((data: any) => void)[] } = {};
   private myDevice: BluetoothDevice | null = null;
@@ -87,46 +86,22 @@ class WorkingBluetoothMeshService {
     }).catch(() => {});
 
     BluetoothMesh.addListener('deviceReady', (event: any) => {
-      this.sendIdentity(event.deviceId);
+      // The link is writable. hybridMesh introduces us with a SIGNED hello on
+      // this link; nothing unauthenticated is sent here.
+      if (event?.deviceId) this.emit('linkReady', { id: event.deviceId });
     }).catch(() => {});
 
     BluetoothMesh.addListener('messageReceived', (event: any) => {
-      try {
-        const parsed = JSON.parse(event.message);
-        if (parsed?.type === 'ble_identity' && parsed.pubkey) {
-          const mac = event.deviceId;
-          this.macToPubkey.set(mac, parsed.pubkey);
-          const peer = this.peers.get(mac);
-          if (peer) {
-            const handle = parsed.handle || `@${parsed.pubkey.substring(0, 8)}`;
-            this.peers.set(mac, { ...peer, name: handle, handle });
-            this.emit('peersUpdated', Array.from(this.peers.values()));
-          }
-          return;
-        }
-      } catch {
-        // Not JSON — treat as plain message
-      }
-
-      const fromId = this.macToPubkey.get(event.deviceId) || event.deviceId;
+      // Always report the BLE MAC as the transport id. Identity comes only from
+      // signatures checked in hybridMesh, never from claims on this link.
       this.emit('messageReceived', {
         id: `bt-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`,
-        from: fromId,
+        from: event.deviceId,
         to: 'me',
         content: event.message,
         timestamp: Date.now()
       });
     }).catch(() => {});
-  }
-
-  private async sendIdentity(deviceId: string): Promise<void> {
-    if (!this.myPubkey || !this.nativeBluetoothPlugin) return;
-    try {
-      await this.nativeBluetoothPlugin.sendMessage({
-        deviceId,
-        message: JSON.stringify({ type: 'ble_identity', pubkey: this.myPubkey, handle: this.myHandle })
-      });
-    } catch {}
   }
 
   private failUnavailable(context: string): boolean {

@@ -1,8 +1,6 @@
 import { hybridMesh, HybridMeshPeer, HybridMeshMessage } from './hybridMesh';
 import { meshPermissions } from './meshPermissions';
-import { xcEconomy } from './xcEconomy';
-import { getXitBotResponse } from './hybridAI';
-import { networkStateManager } from './networkStateManager';
+import { identityService } from './identityService';
 
 export interface MeshDataPacket {
   id: string;
@@ -46,7 +44,6 @@ class MeshDataSyncService {
   // ── FIX #4: store cleanup interval so destroy() can clear it ──
   private cleanupInterval: any = null;
   private dataVersion = 1;
-  private readonly PROFILE_PACKET_ID = 'user_profile_me';
 
   // ── FIX #5: store bound handlers so destroy() can remove them ──
   private onMeshData = (e: any) => this.handleIncomingData(e.detail);
@@ -104,14 +101,14 @@ class MeshDataSyncService {
   ): Promise<string> {
     const isProfile = type === 'user_profile';
     const packetId = isProfile
-      ? this.PROFILE_PACKET_ID
+      ? `user_profile_${this.myNodeId()}`
       : `${type}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     const existing = isProfile ? this.dataStore.get(packetId) : undefined;
 
     const packet: MeshDataPacket = {
       id: packetId,
       type,
-      nodeId: 'me',
+      nodeId: this.myNodeId(),
       timestamp: Date.now(),
       data,
       version: existing ? existing.version + 1 : this.dataVersion++,
@@ -138,14 +135,28 @@ class MeshDataSyncService {
     }));
   }
 
+  private myNodeId(): string {
+    return identityService.getPublicKeySync() || 'me';
+  }
+
+  private isOwnNode(nodeId: string): boolean {
+    return nodeId === 'me' || nodeId === identityService.getPublicKeySync();
+  }
+
   private handleIncomingData(message: HybridMeshMessage) {
     try {
       const meshData = message.content as any;
       if (meshData?.type !== 'mesh_data') return;
 
-      // ── FIX #3: validate packet before using it ──
       const packet: MeshDataPacket = meshData?.payload;
       if (!packet?.id || !packet?.type || !packet?.nodeId) return;
+
+      // message.from is the signature-verified author of the mesh event.
+      // A packet may only speak for its own author (no 'me' spoofing, no
+      // claiming another node's id). Multi-hop relay is done by hybridMesh,
+      // which forwards the original signed event unchanged.
+      if (this.isOwnNode(packet.nodeId)) return;
+      if (packet.nodeId !== message.from) return;
 
       if (!this.hasPermissionToReceive(packet)) return;
       if (packet.ttl && (Date.now() - packet.timestamp) > packet.ttl) return;
@@ -162,9 +173,7 @@ class MeshDataSyncService {
       this.dataStore.set(packet.id, packet);
       this.saveLocalData();
       this.notifyListeners('dataReceived', packet);
-      this.relayPacket(packet, message.from);
 
-      if (packet.type === 'ai_request') this.handleAIRequest(packet);
       if (packet.type === 'chat_message_delete') this.handleChatMessageDelete(packet);
     } catch (error) {
       console.error('Failed to handle incoming mesh data:', error);
@@ -172,16 +181,18 @@ class MeshDataSyncService {
   }
 
   private hasPermissionToReceive(packet: MeshDataPacket): boolean {
-    if (packet.nodeId === 'me') return true;
     switch (packet.type) {
       case 'user_profile': return meshPermissions.canViewProfile(packet.nodeId);
-      case 'chat_message': return meshPermissions.canChatWith(packet.nodeId);
       case 'chat_message_delete': return meshPermissions.canChatWith(packet.nodeId);
       case 'marketplace_listing': return meshPermissions.canViewMarketplace(packet.nodeId);
-      case 'banking_transaction': return false;
       case 'node_status': return meshPermissions.canViewNodeStatus(packet.nodeId);
-      case 'ai_request': return true;
-      default: return false;
+      // Private chat is never synced through broadcast packets; banking stays local;
+      // AI requests go point-to-point through hybridAI (gift-wrapped).
+      case 'chat_message':
+      case 'banking_transaction':
+      case 'ai_request':
+      default:
+        return false;
     }
   }
 
@@ -206,48 +217,6 @@ class MeshDataSyncService {
       };
     }
     return null;
-  }
-
-  private async relayPacket(packet: MeshDataPacket, sourceNodeId: string) {
-    if (packet.nodeId === 'me') return;
-    if (packet.ttl && (Date.now() - packet.timestamp) > packet.ttl * 0.8) return;
-
-    // ── FIX #2: check peers FIRST, only reward XC if actually relaying ──
-    const peers = hybridMesh.getPeers().filter(p => p.id !== sourceNodeId && p.isConnected);
-    if (peers.length === 0) return;
-
-    xcEconomy.addXC(1, `Mesh Relay Reward: ${packet.type}`, `relay_${packet.id}`);
-
-    // ── FIX #2: send to each peer individually (not a blind broadcast back to source) ──
-    for (const peer of peers) {
-      await hybridMesh.sendMessage(
-        JSON.stringify({ type: 'mesh_data', payload: packet, isRelayed: true }),
-        peer.id
-      );
-    }
-  }
-
-  private async handleAIRequest(packet: MeshDataPacket) {
-    const nostr = networkStateManager.getStatus().services.get('nostr');
-    const webrtc = networkStateManager.getStatus().services.get('ablyWebRTC');
-    const hasInternet =
-      (nostr?.isConnected && nostr?.isHealthy) ||
-      (webrtc?.isConnected && webrtc?.isHealthy);
-
-    if (!hasInternet) return;
-
-    try {
-      const response = await getXitBotResponse(packet.data.text);
-      await this.broadcastData('chat_message', {
-        id: `ai_resp_${packet.id}`,
-        text: response,
-        senderId: 'xit-bot',
-        replyTo: packet.id,
-        timestamp: Date.now()
-      }, 'normal');
-    } catch (error) {
-      console.error('❌ Uplink AI Bridge failed:', error);
-    }
   }
 
   private handleChatMessageDelete(packet: MeshDataPacket) {
@@ -278,7 +247,7 @@ class MeshDataSyncService {
 
     const now = Date.now();
     this.nodeStatuses.forEach((status, nodeId) => {
-      if (nodeId !== 'me' && !peers.find(p => p.id === nodeId)) {
+      if (!this.isOwnNode(nodeId) && !peers.find(p => p.id === nodeId)) {
         if (now - status.lastSeen > 60000) status.status = 'offline';
       }
     });
@@ -311,7 +280,7 @@ class MeshDataSyncService {
     if (peers.length === 0) return;
     await hybridMesh.sendMessage(JSON.stringify({
       type: 'sync_request',
-      nodeId: 'me',
+      nodeId: this.myNodeId(),
       timestamp: Date.now(),
       dataVersion: this.dataVersion
     }));
@@ -333,13 +302,17 @@ class MeshDataSyncService {
   private pruneStoredPackets(): void {
     const now = Date.now();
     const packets = Array.from(this.dataStore.values());
-    const latestProfile = packets
-      .filter(p => p.type === 'user_profile')
-      .sort((a, b) => b.timestamp - a.timestamp)[0];
+    // Keep the newest profile per author.
+    const latestProfileByNode = new Map<string, MeshDataPacket>();
+    packets.filter(p => p.type === 'user_profile').forEach(p => {
+      const cur = latestProfileByNode.get(p.nodeId);
+      if (!cur || p.timestamp > cur.timestamp) latestProfileByNode.set(p.nodeId, p);
+    });
 
     const pruned = packets.filter(packet => {
       if (packet.ttl && now - packet.timestamp > packet.ttl) return false;
-      if (packet.type === 'user_profile' && latestProfile) return packet.id === latestProfile.id;
+      if (packet.type === 'user_profile') return latestProfileByNode.get(packet.nodeId)?.id === packet.id;
+      if (packet.type === 'chat_message') return false; // legacy broadcast copies of private chats
       return true;
     });
 
@@ -361,14 +334,14 @@ class MeshDataSyncService {
   }
 
   async syncUserProfile(profile: any) { return this.broadcastData('user_profile', profile, 'high'); }
-  async syncChatMessage(message: any) { return this.broadcastData('chat_message', message, 'normal'); }
+  /** @deprecated Private chat must never be broadcast. Kept as a no-op for old call sites. */
+  async syncChatMessage(_message: any): Promise<string> { return ''; }
   async syncChatMessageDelete(chatId: string, messageId: string) { 
     return this.broadcastData('chat_message_delete', { chatId, messageId }, 'high'); 
   }
   async syncMarketplaceListing(listing: any) { return this.broadcastData('marketplace_listing', listing, 'normal'); }
   async syncBankingTransaction(transaction: any) { return this.broadcastData('banking_transaction', transaction, 'high'); }
   async syncNodeStatus(status: any) { return this.broadcastData('node_status', status, 'low'); }
-  async syncAIRequest(text: string) { return this.broadcastData('ai_request', { text }, 'normal'); }
 
   getUserProfiles() { return Array.from(this.dataStore.values()).filter(p => p.type === 'user_profile'); }
   getChatMessages() { return Array.from(this.dataStore.values()).filter(p => p.type === 'chat_message'); }

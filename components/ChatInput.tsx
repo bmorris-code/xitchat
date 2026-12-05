@@ -54,16 +54,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
 
   // ---------------- Typing indicator ----------------
   const broadcastTyping = (typing: boolean) => {
-    const payload = JSON.stringify({
-      type: 'typing',
-      chatId: chatId || 'unknown',
-      handle: myHandle,
-      isTyping: typing,
-      timestamp: Date.now(),
-    });
-    try {
-      hybridMesh.sendMessage(payload);
-    } catch {}
+    // Private to this contact (gift-wrapped, direct links only). Never
+    // broadcast: a public typing event would reveal who is chatting with whom.
+    void hybridMesh.sendTyping(nostrRecipient, typing).catch(() => {});
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {

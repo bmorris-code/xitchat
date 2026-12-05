@@ -169,6 +169,9 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
           <p className="text-[10px] font-bold opacity-50 uppercase tracking-[0.2em] mt-2 text-white/30">
             {isLocating ? 'scanning_geohash_sector...' : 'active_mesh_nodes_discovered'}
           </p>
+          <p className="text-[10px] font-bold uppercase tracking-[0.15em] mt-2 text-amber-400/70">
+            rooms are public: anyone in the area can read them
+          </p>
         </div>
         <div className="flex items-center gap-4">
           <button
@@ -196,9 +199,11 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
             <div className="flex-1">
               <div className="flex items-center gap-3">
                 <h3 className="text-lg font-bold uppercase tracking-tight text-white group-hover:text-white transition-colors flex items-center gap-2">
-                  {room.isEncrypted && <i className="fa-solid fa-lock text-[10px] text-[#00ff41]"></i>}
                   #{room.name.toLowerCase().replace(/\s+/g, '_')}
                 </h3>
+                <span className="text-[8px] bg-amber-500/10 text-amber-400 border border-amber-500/30 px-1.5 py-0.5 font-bold">
+                  PUBLIC
+                </span>
                 {room.geohash !== 'global' && (
                   <span className="text-[8px] bg-[#00ff41]/10 text-[#00ff41] border border-[#00ff41]/30 px-1.5 py-0.5 font-bold">
                     LOCAL AREA
@@ -278,8 +283,7 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
                   className="w-4 h-4 accent-[#00ff41]"
                 />
                 <label htmlFor="privacy-toggle" className="text-xs font-bold uppercase tracking-widest cursor-pointer flex items-center gap-2">
-                  <i className="fa-solid fa-lock text-[10px] text-[#00ff41]"></i>
-                  private_room (e2ee)
+                  unlisted_room (still readable by anyone with the room name)
                 </label>
               </div>
 
@@ -335,7 +339,6 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
                   established request for uplink to:
                 </p>
                 <div className="flex items-center justify-center gap-2 mb-2">
-                  {confirmingRoom.isEncrypted && <i className="fa-solid fa-lock text-sm text-[#00ff41]"></i>}
                   <p className="text-xl font-black uppercase tracking-tighter text-white glow-text">
                     #{confirmingRoom.name.toLowerCase().replace(/\s+/g, '_')}
                   </p>

@@ -1,3 +1,4 @@
+import { escapeHtml } from './safeDom';
 
 // Privacy Service - User permission controls for viewing messages and images
 // All data stays local on device with user-controlled access
@@ -241,7 +242,7 @@ class PrivacyService {
               ${hasPin ? 'auth_required.exe' : 'no_pin_detected.exe'}
             </h3>
             <p class="text-[10px] font-bold opacity-50 uppercase tracking-widest mb-8 text-center px-4">
-              ${hasPin ? `Secure access to ${contentType} payload requires PIN verification.` : `Critical: No security PIN has been established. You must set a PIN in Settings.`}
+              ${hasPin ? `Secure access to ${escapeHtml(contentType)} payload requires PIN verification.` : `Critical: No security PIN has been established. You must set a PIN in Settings.`}
             </p>
             ${hasPin ? `
               <input type="password" id="auth-pin" maxlength="4" 
@@ -323,7 +324,7 @@ class PrivacyService {
           <div class="relative z-10">
             <h3 class="text-xl font-black uppercase tracking-[0.2em] mb-6 text-center text-amber-500">unverified_node.exe</h3>
             <p class="text-[10px] font-bold opacity-50 uppercase tracking-widest mb-8 text-center">
-              Incoming transmission from unverified node: ${senderId.substring(0, 12)}...
+              Incoming transmission from unverified node: ${escapeHtml(senderId.substring(0, 12))}...
             </p>
             <div class="grid grid-cols-2 gap-4">
               <button id="verify-deny" class="terminal-btn py-3 text-[10px] uppercase font-bold border-red-500 text-red-500">block_node</button>

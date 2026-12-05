@@ -64,6 +64,9 @@ class HybridAIService {
     window.addEventListener('meshAIRequest', async (event: any) => {
       if (this.isOnline && this.isGroqHealthy) {
         const { requestId, userMessage, fromNode } = event.detail;
+        // Proxying spends our API quota: cap per requester and message size.
+        if (typeof userMessage !== 'string' || userMessage.length > 2000) return;
+        if (!this.allowProxyRequest(String(fromNode))) return;
         console.log(`🤖 Mesh AI Proxy: Processing request from ${fromNode}`);
         try {
           const response = await this.getXitBotResponse(userMessage, true);
@@ -188,6 +191,18 @@ class HybridAIService {
         data: { requestId, userMessage }
       }), targetPeer);
     });
+  }
+
+  private proxyRequestLog = new Map<string, number[]>();
+
+  /** Max 5 proxied AI requests per peer per 10 minutes. */
+  private allowProxyRequest(fromNode: string): boolean {
+    const now = Date.now();
+    const recent = (this.proxyRequestLog.get(fromNode) || []).filter(t => now - t < 10 * 60 * 1000);
+    if (recent.length >= 5) return false;
+    recent.push(now);
+    this.proxyRequestLog.set(fromNode, recent);
+    return true;
   }
 
   async getXitBotResponse(userMessage: string, skipMesh: boolean = false): Promise<string> {

@@ -1,5 +1,6 @@
 
 import React from 'react';
+import { openImagePreview } from '../services/safeDom';
 
 interface MediaGalleryProps {
     isOpen: boolean;
@@ -21,20 +22,7 @@ const MediaGallery: React.FC<MediaGalleryProps> = ({
     if (!isOpen) return null;
 
     const handlePreview = (img: any) => {
-        const modal = document.createElement('div');
-        modal.className = 'fixed inset-0 z-[300] bg-black/95 flex items-center justify-center p-6 cursor-pointer';
-        modal.innerHTML = `
-      <div class="relative max-w-4xl max-h-full">
-        <img src="${img.url}" class="max-w-full max-h-full rounded" alt="${img.caption}" />
-        <div class="absolute bottom-0 left-0 right-0 bg-black/80 p-4 rounded-b">
-          <h3 class="text-white font-bold">${img.caption}</h3>
-          <p class="text-white/60 text-sm">${img.category} • ${img.size}</p>
-        </div>
-        <button class="absolute top-4 right-4 bg-red-500 text-white px-3 py-1 rounded">Close</button>
-      </div>
-    `;
-        modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
-        document.body.appendChild(modal);
+        openImagePreview(img.url, img.caption, `${img.category ?? ''} • ${img.size ?? ''}`, 'z-[300]');
     };
 
     const savedImages = JSON.parse(localStorage.getItem('xitchat_gallery_images') || '[]');

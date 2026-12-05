@@ -308,6 +308,9 @@ class WiFiP2PService {
       try { this.broadcastChannel.postMessage(payload); } catch {}
     }
 
+    // Chat frames never go to Nostr (see sendMessage); only WebRTC set-up does.
+    if (type === 'chat') return;
+
     try {
       if (nostrService.isConnected()) {
         await nostrService.publishChannelMessage('xitchat-wifi-signaling', `${this.nostrSignalingPrefix}${payload}`);
@@ -424,7 +427,9 @@ class WiFiP2PService {
         });
         return true;
       } catch (error) {
-        console.warn('Native WiFi Direct send failed, falling back to signaling:', error);
+        // No fallback: a mesh frame must never be republished anywhere public.
+        console.warn('Native WiFi Direct send failed:', error);
+        return false;
       }
     }
 
@@ -448,15 +453,10 @@ class WiFiP2PService {
       this.initiateWebRTCConnection(peerId).catch(() => {});
     }
 
-    // Fall back to Nostr signaling
-    try {
-      await this.sendSignal(peerId, 'chat', content);
-      this.emit('messageSent', message);
-      return true;
-    } catch (error) {
-      console.warn('Failed to send WiFi P2P signal:', error);
-      return false;
-    }
+    // No open data channel: report failure. Chat frames are never sent over
+    // the public Nostr signaling channel, which would permanently publish
+    // signed metadata about who is messaging whom.
+    return false;
   }
 
   setUserInfo(name: string, handle: string): void {

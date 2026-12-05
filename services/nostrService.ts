@@ -6,7 +6,11 @@
 import * as nostrTools from 'nostr-tools';
 import * as secp256k1 from '@noble/secp256k1';
 import { networkStateManager, NetworkService } from './networkStateManager';
-import { localStorageService } from './localStorageService';
+import { identityService } from './identityService';
+import {
+  GIFT_WRAP_KIND, MESH_PUBLIC_KIND, SeenCache, SignedEvent,
+  unwrapDirectMessage, wrapDirectMessage
+} from './meshEnvelope';
 
 // Hash configuration handled automatically by nostr-tools v2.x
 
@@ -58,6 +62,7 @@ class NostrService {
   private peers: Map<string, NostrPeer> = new Map();
   private listeners: { [key: string]: ((data: any) => void)[] } = {};
   private isInitialized = false;
+  private seenWraps = new SeenCache(2000);
 
   // ── FIX #1: shared init promise to prevent concurrent initialize() races ──
   private initPromise: Promise<boolean> | null = null;
@@ -140,17 +145,10 @@ class NostrService {
       if (privateKey) {
         this.privateKey = privateKey;
       } else {
-        const savedKey = await localStorageService.retrieveData('nostr_key');
-        if (savedKey && savedKey.length === 64) {
-          this.privateKey = savedKey;
-        } else {
-          const secretKey = new Uint8Array(32);
-          crypto.getRandomValues(secretKey);
-          this.privateKey = Array.from(secretKey)
-            .map((b: number) => (b < 16 ? '0' : '') + b.toString(16))
-            .join('');
-          await localStorageService.storeData('nostr_key', this.privateKey);
-        }
+        // Single app identity: the Nostr key is owned by identityService and
+        // stored encrypted at rest (never as plaintext localStorage).
+        await identityService.init();
+        this.privateKey = identityService.getSecretKeyHex();
       }
 
       // ── FIX #2: compute key bytes once here ──────────────────────────────
@@ -159,13 +157,8 @@ class NostrService {
         cleanHex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16))
       );
 
-      const publicKeyBytes = secp256k1.getPublicKey(this.privateKeyBytes);
-      const finalPubKey = publicKeyBytes.length === 33
-        ? publicKeyBytes.slice(1)
-        : publicKeyBytes;
-      this.publicKey = Array.from(finalPubKey)
-        .map((b: number) => (b < 16 ? '0' : '') + b.toString(16))
-        .join('');
+      // x-only (BIP-340) public key, the same value identityService reports.
+      this.publicKey = nostrTools.getPublicKey(this.privateKeyBytes);
 
       this.pool = new nostrTools.SimplePool();
       await this.connectToRelays();
@@ -256,13 +249,20 @@ class NostrService {
     this.eventSubscription = this.pool!.subscribeMany(
       activeRelays,
       [
+        // NIP-17 gift wraps carry a randomised created_at up to 2 days in the past.
+        { kinds: [GIFT_WRAP_KIND], '#p': [this.publicKey!], since: since - 2 * 24 * 3600, limit: 100 },
+        // Legacy NIP-04 DMs (receive-only, deprecated).
         { kinds: [4], '#p': [this.publicKey!], since, limit: 10 },
         { kinds: [1], '#t': ['xitchat'], since },
-        { kinds: [42], since, limit: 20 }
+        { kinds: [42], since, limit: 20 },
+        // Signed public mesh events bridged through relays (ephemeral kind).
+        { kinds: [MESH_PUBLIC_KIND], '#t': ['xitchat'], since: Math.floor(Date.now() / 1000) - 60 }
       ],
       {
         onevent: (event: any) => {
-          if (event.kind === 4) this.handleDirectMessage(event);
+          if (event.kind === GIFT_WRAP_KIND) this.handleGiftWrap(event);
+          else if (event.kind === MESH_PUBLIC_KIND) this.emit('meshEvent', event);
+          else if (event.kind === 4) this.handleDirectMessage(event);
           else if (event.kind === 1) this.handleTaggedTextNote(event);
           else if (event.kind === 42) this.emit('channelMessageReceived', event);
         },
@@ -273,6 +273,24 @@ class NostrService {
     );
   }
 
+  /** NIP-17: open a gift wrap addressed to us; the seal authenticates the sender. */
+  private handleGiftWrap(event: SignedEvent): void {
+    if (!this.privateKeyBytes) return;
+    if (!this.seenWraps.add(event.id)) return;
+    const dm = unwrapDirectMessage(event, this.privateKeyBytes);
+    if (!dm) return;
+    this.emit('messageReceived', {
+      id: dm.id,
+      from: dm.sender,
+      content: dm.content,
+      timestamp: new Date(dm.createdAt * 1000),
+      type: 'direct',
+      verified: true,
+      protocol: 'nip17'
+    });
+  }
+
+  /** @deprecated NIP-04 receive path kept only for messages from older clients. */
   private async handleDirectMessage(event: any): Promise<void> {
     try {
       const decrypted = await nostrTools.nip04.decrypt(
@@ -285,7 +303,9 @@ class NostrService {
         from: event.pubkey,
         content: decrypted,
         timestamp: new Date(event.created_at * 1000),
-        type: 'direct'
+        type: 'direct',
+        verified: true,
+        protocol: 'nip04'
       });
     } catch {}
   }
@@ -307,6 +327,11 @@ class NostrService {
 
   // ── FIX #2: all send methods use this.privateKeyBytes — no recomputation ──
 
+  /**
+   * Private message over relays as a NIP-17 gift wrap (kind 1059). Relays see
+   * only a random one-time key and the recipient tag — not the sender, the
+   * real timestamp, or the content.
+   */
   async sendDirectMessage(recipientPublicKey: string, content: string): Promise<boolean> {
     try {
       if (!this.privateKeyBytes || !this.pool || this.connectedRelays.size === 0) {
@@ -319,32 +344,34 @@ class NostrService {
         if ((decoded.type as unknown as string) === 'npub')
           recipientPublicKey = decoded.data as unknown as string;
       }
+      recipientPublicKey = recipientPublicKey.replace(/^(nostr-|node-)/, '').toLowerCase();
 
-      const encrypted = await nostrTools.nip04.encrypt(
-        this.privateKey!,
-        recipientPublicKey,
-        content
-      );
-      const event = nostrTools.finalizeEvent(
-        { kind: 4, created_at: Math.floor(Date.now() / 1000), tags: [['p', recipientPublicKey]], content: encrypted },
-        this.privateKeyBytes
-      );
-
-      try {
-        await this.publishToRelays(event);
-        return true;
-      } catch (publishError: any) {
-        if (this.isRelayPolicyError(publishError)) {
-          console.warn('⚠️ Some relays rejected DM (policy) - may still be delivered');
-          return true;
-        }
-        throw publishError;
-      }
+      const wrap = wrapDirectMessage(this.privateKeyBytes, recipientPublicKey, content);
+      return await this.publishSignedEvent(wrap);
     } catch (error) {
       console.error('❌ Failed to send Nostr DM:', error);
       return false;
     }
   }
+
+  /**
+   * Publish an already-signed event (a gift wrap or a public mesh event) as-is.
+   * Used by the hybrid mesh router so the same event id travels on every transport.
+   */
+  async publishSignedEvent(event: SignedEvent): Promise<boolean> {
+    if (!this.pool || this.connectedRelays.size === 0) return false;
+    if (event.kind === GIFT_WRAP_KIND) this.seenWraps.add(event.id);
+    try {
+      await this.publishToRelays(event);
+      return true;
+    } catch (publishError: any) {
+      if (this.isRelayPolicyError(publishError)) return true;
+      console.warn('⚠️ Relay publish failed:', publishError?.message || publishError);
+      return false;
+    }
+  }
+
+  getSecretKeyBytes(): Uint8Array | null { return this.privateKeyBytes; }
 
   async broadcastMessage(content: string): Promise<boolean> {
     try {
