@@ -1,7 +1,7 @@
 import { enhancedDiscovery, type DiscoveredPeer } from './enhancedDiscovery';
 import { identityService } from './identityService';
 import { releaseInfo } from './releaseInfo';
-import { trustStore } from './trustStore';
+import { contactPolicy } from './contactPolicy';
 import { qrDataUrl } from './qr';
 
 export interface ContactInvitePayload {
@@ -159,7 +159,9 @@ export const parseContactInviteInput = (input: string): ContactInvitePayload => 
 
 export const importContactInvite = async (input: string): Promise<DiscoveredPeer> => {
   const payload = parseContactInviteInput(input);
-  await trustStore.verify(payload.id, payload.handle || payload.name);
+  // An invite adds a contact; it does NOT verify them (that needs the
+  // safety-number check in person).
+  contactPolicy.addContact(payload.id, payload.handle || payload.name);
   await enhancedDiscovery.addPeerManually({
     id: payload.id,
     name: payload.name,

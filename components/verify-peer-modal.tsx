@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { identityService } from '../services/identityService';
+import { contactPolicy } from '../services/contactPolicy';
 import { trustStore } from '../services/trustStore';
 
 interface VerifyPeerModalProps {
@@ -52,6 +53,8 @@ export default function VerifyPeerModal({ isOpen, peerPk, peerLabel, onClose, on
       return;
     }
     await trustStore.verify(normalizedPeerPk, peerLabel);
+    // A verified key is also a saved contact.
+    contactPolicy.addContact(normalizedPeerPk, contactPolicy.contactLabel(normalizedPeerPk) || peerLabel);
     setStatus('verified');
     onVerified?.();
   };

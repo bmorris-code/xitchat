@@ -520,7 +520,7 @@ const App: React.FC = () => {
                 signerPk: message.signerPk || senderId,
                 // "Verified" means a contact the user added, not merely a valid
                 // signature: every accepted message is signed, strangers included.
-                verified: contactPolicy.isKnownContact(senderId),
+                verified: contactPolicy.isVerified(senderId),
                 via: message.connectionType
               };
 
