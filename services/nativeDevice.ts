@@ -103,10 +103,13 @@ export class NativeDeviceService {
     // Create a custom in-app notification UI
     const notification = document.createElement('div');
     notification.className = 'fixed top-4 right-4 bg-black border border-green-500 text-green-400 p-4 rounded-lg shadow-lg z-50 animate-pulse';
-    notification.innerHTML = `
-      <div class="font-bold text-sm">${title}</div>
-      <div class="text-xs opacity-80">${body}</div>
-    `;
+    const titleEl = document.createElement('div');
+    titleEl.className = 'font-bold text-sm';
+    titleEl.textContent = title;
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'text-xs opacity-80';
+    bodyEl.textContent = body;
+    notification.append(titleEl, bodyEl);
 
     document.body.appendChild(notification);
 

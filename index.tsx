@@ -132,7 +132,10 @@ try {
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   console.error('Failed to render React app:', error);
-  rootElement.innerHTML = `<div style="color: #ff3131; padding: 20px; font-family: monospace;">React Error: ${message}</div>`;
+  const errorBox = document.createElement('div');
+  errorBox.style.cssText = 'color: #ff3131; padding: 20px; font-family: monospace;';
+  errorBox.textContent = `React Error: ${message}`;
+  rootElement.replaceChildren(errorBox);
 }
 
 // Register service worker for PWA functionality

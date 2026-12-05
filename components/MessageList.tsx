@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { openImagePreview } from '../services/safeDom';
 import { Message, Chat } from '../types';
 import SecureImageView from './SecureImageView';
 import SecureMessageView from './SecureMessageView';
@@ -115,16 +116,7 @@ const MessageList: React.FC<MessageListProps> = ({
                 src={msg.imageUrl}
                 alt="Shared"
                 className="max-w-xs rounded border border-current border-opacity-30 cursor-pointer hover:border-opacity-100 transition-all"
-                onClick={() => {
-                  const modal = document.createElement('div');
-                  modal.className = 'fixed inset-0 bg-black bg-opacity-95 z-50 flex items-center justify-center p-4';
-                  modal.innerHTML = `<div class="relative max-w-4xl max-h-full">
-                    <img src="${msg.imageUrl}" class="max-w-full max-h-full rounded"/>
-                    <button class="absolute top-4 right-4 bg-red-500 text-white px-3 py-1 rounded">Close</button>
-                  </div>`;
-                  modal.onclick = e => { if (e.target === modal) modal.remove(); };
-                  document.body.appendChild(modal);
-                }}
+                onClick={() => openImagePreview(msg.imageUrl)}
               />
             )}
             <div className="absolute bottom-2 right-2 bg-black/80 px-2 py-1 rounded text-[8px] opacity-0 group-hover:opacity-100 transition-opacity uppercase tracking-widest">

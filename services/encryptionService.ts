@@ -1,5 +1,9 @@
-// Local Encryption Service - End-to-end encryption for messages and images
-// All operations happen locally on device, no external API calls
+// Local Encryption Service
+// NOTE: 1:1 messages no longer use the RSA functions in this file. They are
+// NIP-17 gift wraps built in meshEnvelope.ts with the single Nostr identity.
+// What remains in use: room (group) helpers and device-key symmetric helpers.
+// Room keys are derived from the public geohash, so room messages are PUBLIC
+// to anyone in the area — the UI labels them as such.
 
 import { localStorageService } from './localStorageService';
 
@@ -124,8 +128,7 @@ class LocalEncryptionService {
 
       this.keyPairs.set(userId, { publicKey, privateKey });
     } catch (e) {
-      console.warn('Failed to restore persisted key pair, regenerating:', e);
-      await this.generateKeyPair(userId);
+      console.warn('Failed to restore legacy RSA key pair:', e);
     }
   }
 
@@ -299,21 +302,18 @@ class LocalEncryptionService {
     return bytes.buffer;
   }
 
-  // ── FIX #1: check storage before generating new keys ──
+  /**
+   * @deprecated The RSA direct-message scheme is retired. Private messages are
+   * now NIP-17 gift wraps (see meshEnvelope.ts). This only loads a legacy key
+   * if one is still on the device, so very old stored messages can be shown;
+   * it never generates or persists new RSA keys.
+   */
   async initializeUser(userId: string): Promise<void> {
-    if (this.keyPairs.has(userId)) return;
-    if (!this.isSupported) { await this.generateKeyPair(userId); return; }
-
+    if (this.keyPairs.has(userId) || !this.isSupported) return;
     try {
       const stored = await localStorageService.retrieveData(`rsa_keypair_${userId}`);
-      if (stored) {
-        await this.importPersistedKeyPair(userId, stored);
-      } else {
-        await this.generateKeyPair(userId);
-      }
-    } catch {
-      await this.generateKeyPair(userId);
-    }
+      if (stored) await this.importPersistedKeyPair(userId, stored);
+    } catch { /* no legacy key */ }
   }
 
   hasUserKeys(userId: string): boolean { return this.keyPairs.has(userId); }
