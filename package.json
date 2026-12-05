@@ -54,11 +54,6 @@
     "tar@6.2.1": "npm:tar@7.5.13"
   },
   "pnpm": {
-    "overrides": {
-      "tar": "^7.5.13",
-      "serialize-javascript": "^7.0.5",
-      "brace-expansion": "^2.0.3"
-    },
     "ignoredBuiltDependencies": [
       "@google/genai",
       "protobufjs"
