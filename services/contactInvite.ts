@@ -2,6 +2,7 @@ import { enhancedDiscovery, type DiscoveredPeer } from './enhancedDiscovery';
 import { identityService } from './identityService';
 import { releaseInfo } from './releaseInfo';
 import { trustStore } from './trustStore';
+import { qrDataUrl } from './qr';
 
 export interface ContactInvitePayload {
   v: 1;
@@ -105,8 +106,9 @@ export const buildMyContactInvite = async (): Promise<{ payload: ContactInvitePa
   };
 };
 
-export const createInviteQrImageUrl = (targetUrl: string, size = 280) =>
-  `https://api.qrserver.com/v1/create-qr-code/?size=${size}x${size}&data=${encodeURIComponent(targetUrl)}`;
+// Generated on the device. The old api.qrserver.com URL sent every invite
+// link to a third-party server.
+export const createInviteQrImageUrl = (targetUrl: string, size = 280) => qrDataUrl(targetUrl, size);
 
 const parseLegacyInviteJson = (input: string): ContactInvitePayload | null => {
   try {
