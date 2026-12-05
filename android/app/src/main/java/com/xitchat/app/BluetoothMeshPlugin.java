@@ -583,6 +583,11 @@ public class BluetoothMeshPlugin extends Plugin {
 
         private void resolve(OutgoingMessage m, boolean success) {
             try {
+                if (!success) {
+                    // Reject so the JS side (which only catches errors) knows the send failed.
+                    m.call.reject("BLE write failed to " + address);
+                    return;
+                }
                 JSObject ret = new JSObject();
                 ret.put("success", success);
                 ret.put("frames", m.frames.size());
