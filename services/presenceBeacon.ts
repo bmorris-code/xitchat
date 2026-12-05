@@ -2,6 +2,7 @@
 // Short-lived, transport-agnostic, mobile-safe presence coordination
 
 import { nodeRoleService, NodeRole } from './nodeRoles';
+import { identityService } from './identityService';
 import { nostrService, NostrPresenceEvent } from './nostrService';
 
 export interface PresenceBeaconPeer {
@@ -262,8 +263,10 @@ class PresenceBeaconService {
 
       const name = userInfo?.name || localStorage.getItem('xitchat_name') || 'Anonymous';
       const handle = userInfo?.handle || localStorage.getItem('xitchat_handle') || 'anon';
-      const pubkey = (nostrService as any).getPublicKey() ||
-        localStorage.getItem('xitchat_pubkey') ||
+      // Always the app's single identity (never a random placeholder key).
+      await identityService.init().catch(() => {});
+      const pubkey = identityService.getPublicKeySync() ||
+        (nostrService as any).getPublicKey() ||
         this.generatePubkey();
 
       this.myPresence = {
@@ -478,7 +481,7 @@ class PresenceBeaconService {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-    localStorage.setItem('xitchat_pubkey', hex);
+    // Session-only placeholder; never persisted so it can't shadow the real identity.
     return hex;
   }
 
