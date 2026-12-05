@@ -989,7 +989,7 @@ const App: React.FC = () => {
       const knownKeys = [
         'xitchat_onboarded', 'xitchat_handle', 'xitchat_name', 'xitchat_pubkey',
         'xitchat_avatar', 'xitchat_mood', 'xitchat_uplink_core', 'xitchat_auth_pin',
-        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images',
+        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images', 'xitchat_gallery_v2', 'xitchat_gallery_likes_v1', 'xitchat_trade_v2',
         'xitchat_intelligence_feed', 'xitchat_message_ack', 'xitchat_muted_buzz_nodes',
         'xitchat_geohash_discovery', 'nostr_pubkey', 'identity_secp256k1_sk_hex_v1',
         'mesh_data_store', 'mesh_node_statuses', 'mesh_permissions', 'mesh_transactions',
