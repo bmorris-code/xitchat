@@ -1,4 +1,29 @@
-// XC Economy Service - Virtual Currency System
+// XC Economy Service — the ONE ledger for XC.
+//
+// XC are game points with no cash value. They live only on this device, are
+// not transferable for money, and cannot be bought or withdrawn. Earning is
+// capped per source per day so the points cannot be farmed.
+
+export const XC_DISCLAIMER = 'XC are game points with no cash value.';
+
+// Most XC that each source can award per calendar day.
+const DAILY_CAPS: Record<string, number> = {
+  daily_bonus: 50,
+  achievement: 500,
+  buzz_post: 25,       // 5 posts
+  interaction: 20,     // 20 likes
+  comment: 0,
+  mesh_connection: 45, // 3 new nodes
+  channel_join: 15,
+  profile_complete: 20,
+  games: 50,
+  marketplace_sale: 200,
+};
+const DEFAULT_DAILY_CAP = 50;
+
+// Ledgers that existed before XC was unified. Their balances were never real
+// (one defaulted to 1240) and are discarded, not merged.
+const LEGACY_LEDGER_KEYS = ['mesh_wallet', 'mesh_transactions', 'joebanker_data'];
 
 export interface XCTransaction {
   id: string;
@@ -40,11 +65,25 @@ class XCEconomyService {
   private listeners: { [key: string]: ((data: any) => void)[] } = {};
   // ── FIX #3: cap transactions stored to prevent unbounded localStorage growth ──
   private readonly MAX_TRANSACTIONS = 200;
+  private earnedToday: { day: string; bySource: Record<string, number> } = { day: '', bySource: {} };
 
   constructor() {
+    this.removeLegacyLedgers();
     this.loadState();
     this.initializeAchievements();
     this.checkDailyStreak();
+  }
+
+  private removeLegacyLedgers() {
+    try { LEGACY_LEDGER_KEYS.forEach(k => localStorage.removeItem(k)); } catch { /* storage unavailable */ }
+  }
+
+  /** How much more `source` may award today (0 = capped). */
+  private remainingToday(source: string): number {
+    const today = new Date().toDateString();
+    if (this.earnedToday.day !== today) this.earnedToday = { day: today, bySource: {} };
+    const cap = DAILY_CAPS[source] ?? DEFAULT_DAILY_CAP;
+    return Math.max(0, cap - (this.earnedToday.bySource[source] || 0));
   }
 
   private loadState() {
@@ -55,6 +94,8 @@ class XCEconomyService {
         this.balance = data.balance || 0;
         this.transactions = data.transactions || [];
         this.streak = data.streak || this.streak;
+        if (Array.isArray(data.achievements)) this.achievements = data.achievements;
+        if (data.earnedToday?.day) this.earnedToday = data.earnedToday;
       }
     } catch (error) {
       console.error('Failed to load XC economy state:', error);
@@ -73,6 +114,8 @@ class XCEconomyService {
       balance: this.balance,
       transactions: this.transactions,
       streak: this.streak,
+      achievements: this.achievements,
+      earnedToday: this.earnedToday,
       timestamp: Date.now()
     };
 
@@ -135,7 +178,10 @@ class XCEconomyService {
   getStreak(): XCStreak { return { ...this.streak }; }
 
   addXC(amount: number, description: string, source: string): boolean {
-    if (amount <= 0) return false;
+    if (!Number.isFinite(amount) || amount <= 0) return false;
+    amount = Math.min(Math.floor(amount), this.remainingToday(source));
+    if (amount <= 0) return false; // daily cap reached for this source
+    this.earnedToday.bySource[source] = (this.earnedToday.bySource[source] || 0) + amount;
 
     this.balance += amount;
     const transaction: XCTransaction = {
@@ -157,7 +203,7 @@ class XCEconomyService {
   }
 
   spendXC(amount: number, description: string, source: string): boolean {
-    if (amount <= 0 || this.balance < amount) return false;
+    if (!Number.isFinite(amount) || amount <= 0 || this.balance < amount) return false;
 
     this.balance -= amount;
     const transaction: XCTransaction = {
@@ -184,11 +230,6 @@ class XCEconomyService {
     this.addXC(5, 'Posted buzz message', 'buzz_post');
     this.updateAchievement('first_post', 1);
     this.updateAchievement('buzz_master', 1);
-  }
-
-  awardComment(): void {
-    this.addXC(2, 'Posted comment', 'comment');
-    this.updateAchievement('social_butterfly', 1);
   }
 
   awardInteraction(): void {
@@ -247,8 +288,6 @@ class XCEconomyService {
   destroy() {
     this.listeners = {};
   }
-
-  debugAddXC(amount: number): void { this.addXC(amount, 'Debug addition', 'debug'); }
 
   getStats() {
     return {

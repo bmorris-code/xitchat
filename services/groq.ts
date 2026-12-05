@@ -124,50 +124,6 @@ export const getQuickRepliesGroq = async (lastMessage: string): Promise<string[]
   }
 };
 
-export interface BuzzItem {
-  title: string;
-  time: string;
-  snippet: string;
-  category: 'NEWS' | 'GOSSIP' | 'UPDATE' | 'AD';
-}
-
-const buzzCache = new Map<string, { data: BuzzItem[]; timestamp: number }>();
-const BUZZ_CACHE_DURATION = 10 * 60 * 1000;
-let lastBuzzApiCall = 0;
-const BUZZ_API_COOLDOWN = 5 * 60 * 1000;
-
-export const getLatestBuzzGroq = async (): Promise<BuzzItem[]> => {
-  const now = Date.now();
-  const cacheKey = 'latest-buzz-groq';
-
-  const cached = buzzCache.get(cacheKey);
-  if (cached && now - cached.timestamp < BUZZ_CACHE_DURATION) return cached.data;
-  if (now - lastBuzzApiCall < BUZZ_API_COOLDOWN) return getFallbackBuzz();
-
-  try {
-    lastBuzzApiCall = now;
-    const response = await groqFetch({
-      messages: [
-        { role: 'system', content: `Create 5 buzz items for XitChat as JSON array with title, time, snippet, category.` },
-        { role: 'user', content: 'Generate 5 trending news items for the XitChat mesh network buzz feed.' }
-      ],
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.9,
-      max_tokens: 800,
-      response_format: { type: 'json_object' }
-    });
-
-    const content = response.choices[0]?.message?.content || '[]';
-    const parsed = JSON.parse(content);
-    const result = Array.isArray(parsed) ? parsed : getFallbackBuzz();
-
-    buzzCache.set(cacheKey, { data: result, timestamp: now });
-    return result;
-  } catch (error) {
-    return getFallbackBuzz();
-  }
-};
-
 const getFallbackChatResponse = (userMessage: string): string => {
   const lower = userMessage.toLowerCase();
   if (lower.includes('hello') || lower.includes('hi')) return 'Hey there! Ready to surf the digital waves?';
@@ -183,17 +139,6 @@ const getFallbackChatResponse = (userMessage: string): string => {
     'Excellent question! Let me dial into the mainframe for you...'
   ];
   return responses[Math.floor(Math.random() * responses.length)];
-};
-
-const getFallbackBuzz = (): BuzzItem[] => {
-  const fallbackData = [
-    { title: 'Mesh Signal Strong', time: 'Now', snippet: 'All systems operating at peak efficiency.', category: 'UPDATE' as const },
-    { title: 'Static on Channel 7', time: '5m ago', snippet: 'Minor interference detected. Routing around issue.', category: 'NEWS' as const },
-    { title: 'New Nodes Online', time: '12m ago', snippet: 'Fresh mesh nodes detected nearby.', category: 'NEWS' as const },
-    { title: 'Terminal Theme Pack', time: '1h ago', snippet: 'Limited edition retro themes now available.', category: 'AD' as const },
-    { title: 'Cipher Challenge', time: '2h ago', snippet: 'Weekly challenge starts soon.', category: 'GOSSIP' as const }
-  ];
-  return fallbackData.sort(() => Math.random() - 0.5).slice(0, 4);
 };
 
 export const checkGroqHealth = async (): Promise<boolean> => {

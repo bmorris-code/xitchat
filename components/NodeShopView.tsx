@@ -365,7 +365,7 @@ const NodeShopView: React.FC<NodeShopViewProps> = ({
     if (!selectedItem) return;
 
     if (balance < selectedItem.price) {
-      alert('INSUFFICIENT_FUNDS: Please top up your XC units at JoeBanker.');
+      alert('NOT ENOUGH XC: earn points with daily logins, posts and games. XC are game points with no cash value.');
       return;
     }
 

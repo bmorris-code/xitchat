@@ -4,15 +4,13 @@
 import {
   getXitBotResponse as getXitBotResponseGemini,
   streamXitBotResponseGemini,
-  getQuickReplies as getQuickRepliesGemini,
-  getLatestBuzz as getLatestBuzzGemini
+  getQuickReplies as getQuickRepliesGemini
 } from './gemini';
 
 import {
   getXitBotResponseGroq,
   streamXitBotResponseGroq,
   getQuickRepliesGroq,
-  getLatestBuzzGroq,
   checkGroqHealth
 } from './groq';
 
@@ -26,13 +24,6 @@ import {
 import { hybridMesh, HybridMeshPeer } from './hybridMesh';
 
 export type AIProvider = 'groq' | 'gemini' | 'gemma' | 'fallback';
-
-export interface BuzzItem {
-  title: string;
-  time: string;
-  snippet: string;
-  category: string;
-}
 
 class HybridAIService {
   private primaryProvider: AIProvider = 'groq';
@@ -268,15 +259,6 @@ class HybridAIService {
     );
   }
 
-  async getLatestBuzz(): Promise<BuzzItem[]> {
-    return this.executeWithFallback(
-      () => getLatestBuzzGroq(),
-      () => getLatestBuzzGemini(),
-      () => this.getFallbackBuzz(),
-      'Latest Buzz'
-    );
-  }
-
   private getFallbackResponse(userMessage: string): string {
     const lowerMessage = userMessage.toLowerCase();
     if (lowerMessage.includes('hello') || lowerMessage.includes('hi')) return "Hey there! Ready to surf the digital waves? 🌊";
@@ -293,14 +275,6 @@ class HybridAIService {
     ];
 
     return fallbackResponses[Math.floor(Math.random() * fallbackResponses.length)];
-  }
-
-  private getFallbackBuzz(): BuzzItem[] {
-    return [
-      { title: "Mesh Signal Strong", time: "Now", snippet: "All systems operating at peak efficiency.", category: "UPDATE" },
-      { title: "Static on Channel 7", time: "5m ago", snippet: "Minor interference detected. Technicians routing around.", category: "NEWS" },
-      { title: "New Nodes Online", time: "12m ago", snippet: "Fresh mesh nodes detected. Connection strength: optimal.", category: "NEWS" }
-    ];
   }
 
   getProviderStatus() {
@@ -331,4 +305,3 @@ export const hybridAI = new HybridAIService();
 export const getXitBotResponse = (userMessage: string, skipMesh?: boolean) => hybridAI.getXitBotResponse(userMessage, skipMesh);
 export const streamXitBotResponse = (userMessage: string, onToken: (token: string, fullText: string) => void, skipMesh?: boolean) => hybridAI.streamXitBotResponse(userMessage, onToken, skipMesh);
 export const getQuickReplies = (lastMessage: string) => hybridAI.getQuickReplies(lastMessage);
-export const getLatestBuzz = () => hybridAI.getLatestBuzz();

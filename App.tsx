@@ -8,7 +8,7 @@ import { hybridMesh } from './services/hybridMesh';
 import { enhancedDiscovery } from './services/enhancedDiscovery';
 import { realtimeRadar, RadarPeer } from './services/realtimeRadar';
 import { presenceBeacon } from './services/presenceBeacon';
-import { xcEconomy } from './services/xcEconomy';
+import { xcEconomy, XC_DISCLAIMER } from './services/xcEconomy';
 import { realTorService } from './services/realTorService';
 import { realPowService } from './services/realPowService';
 import { realMarketplaceService } from './services/realMarketplaceService';
@@ -29,7 +29,6 @@ import ProfileView from './components/ProfileView';
 import NodeShopView from './components/NodeShopView';
 import MeshMarketplaceView from './components/MeshMarketplaceView';
 import QRDiscovery from './components/QRDiscovery';
-import JoeBankerView from './components/JoeBankerView';
 import XCDashboard from './components/XCDashboard';
 import GalleryView from './components/GalleryView';
 import NativeFeaturesView from './components/NativeFeaturesView';
@@ -118,7 +117,7 @@ const App: React.FC = () => {
   const [bootLogs, setBootLogs] = useState<string[]>([]);
   const [showGemmaSetup, setShowGemmaSetup] = useState(false);
   const [theme, setTheme] = useState<'green' | 'amber' | 'cyan' | 'red'>('green');
-  const [balance, setBalance] = useState(1240);
+  const [balance, setBalance] = useState(() => xcEconomy.getBalance());
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [transmissions, setTransmissions] = useState<Array<{ id: string, message: string, type: 'buzz' | 'chat' | 'system' | 'update', timestamp: number }>>([]);
@@ -1403,7 +1402,7 @@ const App: React.FC = () => {
       if (itemTheme) setTheme(itemTheme as any);
       alert(`PURCHASE_COMPLETE: ${name} added to your inventory!`);
     } else {
-      alert('INSUFFICIENT_XC: Please earn more XC coins by participating in the app!');
+      alert(`NOT ENOUGH XC: earn points with daily logins, posts and games. ${XC_DISCLAIMER}`);
     }
   };
 
@@ -1444,11 +1443,10 @@ const App: React.FC = () => {
     switch (view) {
       case 'apps':
         const services = [
-          { id: 'buzz', icon: 'fa-rss', label: 'The Buzz', color: 'text-amber-400', desc: 'Local news and gossip feed.' },
+          { id: 'buzz', icon: 'fa-rss', label: 'The Buzz', color: 'text-amber-400', desc: 'Public posts from people on XitChat. Anyone can read them.' },
           { id: 'marketplace', icon: 'fa-users-viewfinder', label: 'Local Trade', color: 'text-green-400', desc: 'Community board for real items & meetups.' },
-          { id: 'joebanker', icon: 'fa-piggy-bank', label: 'JoeBanker', color: 'text-[#00ff41]', desc: 'Manage your XC units.' },
-          { id: 'xc_dashboard', icon: 'fa-coins', label: 'XC Economy', color: 'text-yellow-400', desc: 'View your XC balance and transactions.' },
-          { id: 'tradepost', icon: 'fa-shop', label: 'Node Shop', color: 'text-cyan-400', desc: 'Official digital skins and node gear.' },
+          { id: 'xc_dashboard', icon: 'fa-coins', label: 'XC Points', color: 'text-yellow-400', desc: 'Your XC game points, streak and achievements. No cash value.' },
+          { id: 'tradepost', icon: 'fa-shop', label: 'Node Shop', color: 'text-cyan-400', desc: 'Spend XC points on themes and skins.' },
           { id: 'games', icon: 'fa-gamepad', label: 'Play Lounge', color: 'text-purple-400', desc: 'Retro arcade and gaming.' },
           { id: 'gallery', icon: 'fa-images', label: 'Pics Gallery', color: 'text-orange-400', desc: 'Shared node transmissions.' },
           { id: 'nostr', icon: 'fa-globe', label: 'Nostr Network', color: 'text-violet-400', desc: 'Discover global peers on the Nostr network.' },
@@ -1485,7 +1483,8 @@ const App: React.FC = () => {
       case 'rooms': return <RoomsView onJoinRoom={(roomId) => { handleJoinRoom(roomId); setView('chats'); }} />;
       case 'games': return <GamesView onWinXC={(amount) => { xcEconomy.addXC(amount, 'Game winnings', 'games'); setBalance(xcEconomy.getBalance()); }} onBack={() => setView('apps')} />;
       case 'tradepost': return <NodeShopView balance={balance} onBuyItem={handleBuyItem} currentTheme={theme} onBack={() => setView('apps')} />;
-      case 'joebanker': return <JoeBankerView onBack={() => setView('apps')} />;
+      case 'joebanker': // JoeBanker was merged into XC Points
+        return <XCDashboard balance={balance} onBack={() => setView('apps')} />;
       case 'xc_dashboard': return <XCDashboard balance={balance} onBack={() => setView('apps')} />;
       case 'gallery': return <GalleryView onBack={() => setView('apps')} />;
       case 'native': return <NativeFeaturesView onBack={() => setView('apps')} />;
