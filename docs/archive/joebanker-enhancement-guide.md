@@ -1,3 +1,5 @@
+> **Archived.** JoeBanker and the separate banking ledger were removed. XC is now a single points ledger with no cash value (`services/xcEconomy.ts`). Kept for history only.
+
 # 🏦 Enhanced JoeBanker - Complete Mesh Banking System
 
 ## 🎯 **Overview**
