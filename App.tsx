@@ -1446,11 +1446,15 @@ const App: React.FC = () => {
   };
 
   const handleNostrPeerChat = (peer: NostrPeer) => {
+    // Chats are keyed by the raw pubkey (never `nostr-<id>`), so messages from
+    // this person land in the same chat and sending routes by verified key.
+    const pk = String(peer.publicKey || peer.id || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
     const user: User = {
-      id: `nostr-${peer.id}`,
+      id: pk,
       name: peer.name || 'Nostr User',
-      handle: peer.nip05 || `@${peer.id.substring(0, 8)}`,
-      avatar: peer.picture || '/icon-192.png',
+      handle: displayHandle(pk, peer.name),
+      avatar: '/icon-192.png', // remote profile pictures are not loaded into chats
       status: 'Online',
       mood: peer.about || 'Connected via Nostr'
     };
