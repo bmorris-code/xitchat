@@ -50,11 +50,9 @@ class POWService {
       const saved = localStorage.getItem('pow_settings');
       if (saved) {
         const settings = JSON.parse(saved);
-        this.isEnabled = settings.enabled || false;
+        // Never auto-start mining on launch (battery); user starts it explicitly.
+        this.isEnabled = false;
         this.stats.currentDifficulty = settings.difficulty || 1;
-        if (this.isEnabled) {
-          this.startPOW();
-        }
       }
     } catch (error) {
       console.error('Failed to load POW settings:', error);

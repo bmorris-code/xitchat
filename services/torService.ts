@@ -53,10 +53,10 @@ class TorService {
       const saved = localStorage.getItem('tor_settings');
       if (saved) {
         const settings = JSON.parse(saved);
-        this.isEnabled = settings.enabled || false;
-        if (this.isEnabled) {
-          this.startTor();
-        }
+        // Disabled: this layer never provided real onion routing. Ignore any
+        // previously saved "enabled" flag so nothing connects on launch.
+        void settings;
+        this.isEnabled = false;
       }
     } catch (error) {
       console.error('Failed to load TOR settings:', error);
@@ -70,17 +70,14 @@ class TorService {
     }));
   }
 
+  /**
+   * Disabled. This was not Tor: it had no onion encryption and connected to
+   * signalling endpoints that do not exist. Kept as a no-op so callers compile.
+   */
   async enableTor(): Promise<boolean> {
-    try {
-      this.isEnabled = true;
-      await this.startTor();
-      this.saveSettings();
-      this.notifyListeners('torEnabled', true);
-      return true;
-    } catch (error) {
-      console.error('Failed to enable TOR:', error);
-      return false;
-    }
+    console.warn('Tor routing is not available in this build.');
+    this.isEnabled = false;
+    return false;
   }
 
   async disableTor(): Promise<boolean> {

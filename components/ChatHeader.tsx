@@ -116,11 +116,6 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
         };
     }, [chat.participant.id]);
 
-    const handleTorToggle = () => {
-        if (torStatus?.connected) torService.disableTor();
-        else torService.enableTor();
-    };
-
     const handlePowToggle = () => {
         if (powStats?.enabled) powService.disablePOW();
         else powService.enablePOW();
@@ -172,20 +167,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                     </div>
                 </div>
 
-                {/* TOR Status */}
-                <div className="flex items-center gap-1">
-                    <button
-                        onClick={handleTorToggle}
-                        className={`flex items-center justify-center w-6 h-6 sm:w-auto sm:px-2 sm:py-1 rounded text-[8px] font-bold uppercase tracking-widest transition-all ${torStatus?.connected
-                            ? 'bg-green-500/20 text-green-400 border border-green-500/50'
-                            : 'bg-red-500/20 text-red-400 border border-red-500/50'
-                            }`}
-                        title={torStatus?.connected ? 'TOR Connected' : 'TOR Disconnected'}
-                    >
-                        <i className="fa-solid fa-shield-halved text-[8px] sm:text-xs"></i>
-                        <span className="hidden md:inline ml-1">TOR</span>
-                    </button>
-                </div>
+                {/* TOR toggle removed: the previous "Tor" layer did not provide onion
+                    routing or IP anonymity, so offering it was misleading. */}
 
                 {/* POW Status */}
                 <div className="flex items-center gap-1">

@@ -86,7 +86,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [appearance, setAppearance] = useState<'system' | 'light' | 'dark'>('dark');
   const [pow, setPow] = useState(false);
-  const [tor, setTor] = useState(true);
+  const [tor, setTor] = useState(false);
   const [uplinkCore, setUplinkCore] = useState('ghost');
   const [torStatus, setTorStatus] = useState<any>(null);
   const [powStats, setPowStats] = useState<any>(null);
@@ -556,44 +556,13 @@ const ProfileView: React.FC<ProfileViewProps> = ({
           {/* Network Section */}
           < div className="space-y-4" >
             <h4 className="text-[10px] font-bold opacity-40 uppercase tracking-[0.2em] text-current">network</h4>
-            <div className="flex gap-3">
-              <button
-                onClick={() => handleTorToggle(false)}
-                className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all ${!tor ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'
-                  }`}
-              >
-                tor off
-              </button>
-              <button
-                onClick={() => handleTorToggle(true)}
-                className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all relative ${tor ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'
-                  }`}
-              >
-                tor on
-                {tor && <span className="absolute right-2 top-2 w-1.5 h-1.5 rounded-full bg-[#00ff41] animate-pulse"></span>}
-              </button>
-            </div>
-
-            {/* Tor Status Log */}
-            <div className="mt-6 p-4 bg-[#111111] border border-current border-opacity-10 rounded-lg font-mono text-[10px] leading-relaxed">
-              <p className="text-current opacity-80 mb-2">
-                tor Status: <span className={torStatus?.connected ? 'text-[#00ff41]' : 'text-red-500'}>
-                  {torStatus?.connected ? `Running, bootstrap ${torStatus.bootstrapProgress}%` : 'Disconnected'}
-                </span>
+            <div className="p-4 bg-[#111111] border border-amber-500/30 rounded-lg font-mono text-[10px] leading-relaxed text-amber-400/80">
+              <p className="mb-2 uppercase tracking-widest font-bold">tor: not available</p>
+              <p className="opacity-70">
+                XitChat does not route traffic through Tor and does not hide your IP address from
+                Nostr relays or nearby peers. Private messages are still end-to-end encrypted
+                (NIP-17), so relays cannot read them or see who sent them.
               </p>
-              <div className="opacity-40 space-y-1">
-                <p>Last: [2m2025-09-15T12:39:12.870251Z[0m [32m INFO[0m</p>
-                <p>[2mtor_guardmgr::guard[0m[:[0m We have found that guard [scrubbed] is usable.</p>
-                {torStatus?.exitNode && (
-                  <p>Exit Node: {torStatus.exitNode.nickname} ({torStatus.exitNode.country})</p>
-                )}
-                {torStatus?.bandwidth > 0 && (
-                  <p>Bandwidth: {(torStatus.bandwidth / 1024 / 1024).toFixed(2)} MB/s</p>
-                )}
-                {torStatus?.circuitCount > 0 && (
-                  <p>Active Circuits: {torStatus.circuitCount}</p>
-                )}
-              </div>
             </div>
           </div >
         </div >
