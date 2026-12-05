@@ -1,5 +1,6 @@
 // services/geohashChannels.ts
 import { meshPermissions } from './meshPermissions';
+import { encodeGeohash } from './geo';
 import { nostrService } from './nostrService';
 import { hybridMesh } from './hybridMesh';
 import { encryptionService, EncryptedData } from './encryptionService';
@@ -317,25 +318,7 @@ class GeohashChannelsService {
   }
 
   private encodeGeohash(lat: number, lng: number, precision: number) {
-    const base32 = '0123456789bcdefghjkmnpqrstuvwxyz';
-    let hash = '', latRange = [-90, 90], lngRange = [-180, 180];
-    let even = true, bit = 0, ch = 0;
-    while (hash.length < precision) {
-      let mid;
-      if (even) {
-        mid = (lngRange[0] + lngRange[1]) / 2;
-        if (lng >= mid) { ch = ch * 2 + 1; lngRange[0] = mid; }
-        else { ch = ch * 2; lngRange[1] = mid; }
-      } else {
-        mid = (latRange[0] + latRange[1]) / 2;
-        if (lat >= mid) { ch = ch * 2 + 1; latRange[0] = mid; }
-        else { ch = ch * 2; latRange[1] = mid; }
-      }
-      even = !even;
-      bit++;
-      if (bit === 5) { hash += base32[ch]; bit = 0; ch = 0; }
-    }
-    return hash;
+    return encodeGeohash(lat, lng, precision);
   }
 
   private findNearbyChannels() {

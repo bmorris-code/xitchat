@@ -1,3 +1,5 @@
+> **Historical guide.** Parts of this describe the older architecture. For how XitChat works today, see [../ARCHITECTURE.md](../ARCHITECTURE.md) and the [README](../../README.md).
+
 # XitChat Unified Documentation & Technical Guide
 
 This document serves as the single source of truth for the XitChat project, consolidating all technical documentation, setup guides, and fix history.

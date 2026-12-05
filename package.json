@@ -1,7 +1,7 @@
 {
   "name": "xitchat",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -21,6 +21,8 @@
     "auto-update-apk": "node scripts/auto-update-apk.cjs",
     "sync:apk-public": "node scripts/sync-public-apk.cjs",
     "preview": "vite preview",
+    "test": "node --experimental-strip-types --import ./tests/register.mjs --test \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p .",
     "vercel-build": "vite build"
   },
   "dependencies": {

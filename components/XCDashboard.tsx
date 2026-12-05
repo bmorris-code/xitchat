@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect } from 'react';
-import { xcEconomy, XCTransaction, XCAchievement } from '../services/xcEconomy';
+import { xcEconomy, XCTransaction, XCAchievement, XC_DISCLAIMER } from '../services/xcEconomy';
 
 interface XCDashboardProps {
   balance: number;
@@ -96,17 +96,18 @@ const XCDashboard: React.FC<XCDashboardProps> = ({ balance, onBack }) => {
               <div className="flex items-center gap-3">
                 <div className="w-2 h-2 bg-[#00ff41] rounded-full animate-pulse shadow-[0_0_8px_#00ff41] shrink-0"></div>
                 <p className="text-[9px] font-bold opacity-40 uppercase tracking-[0.3em] text-white/50 truncate">
-                  {isSyncing ? 'syncing...' : 'ledger_online'}
+                  {isSyncing ? 'syncing...' : 'stored on this device'}
                 </p>
               </div>
             </div>
           </div>
           <div className="text-right w-full md:w-auto flex flex-row md:flex-col justify-between md:justify-end items-center md:items-end border-t border-white/10 pt-3 md:border-0 md:pt-0">
-            <p className="text-[10px] font-black opacity-40 uppercase tracking-[0.4em] mb-0 md:mb-1">credits</p>
+            <p className="text-[10px] font-black opacity-40 uppercase tracking-[0.4em] mb-0 md:mb-1">xc points</p>
             <div className="flex items-baseline justify-end gap-2">
               <span className="text-3xl md:text-4xl font-black text-white glow-text">{balance}</span>
               <span className="text-sm font-bold text-[#00ff41]">XC</span>
             </div>
+            <p className="text-[9px] opacity-40 mt-1">{XC_DISCLAIMER}</p>
           </div>
         </div>
       </div>

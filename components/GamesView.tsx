@@ -11,42 +11,25 @@ interface GamesViewProps {
 const GamesView: React.FC<GamesViewProps> = ({ onWinXC, onBack }) => {
   const [activeGameId, setActiveGameId] = useState<string | null>(null);
 
+  // Only games that actually work. No made-up player counts.
   const games = [
-    { 
-      id: 'snake', 
-      name: 'Snake', 
-      category: 'Arcade', 
-      xc: 'Win up to 500XC', 
-      players: '12k', 
+    {
+      id: 'tictactoe',
+      name: 'Tic-Tac-Toe',
+      category: 'Strategy',
+      mode: '2 players (contacts) or vs computer',
+      xc: 'Small XC for wins',
       img: '/icon-192.png',
-      description: 'Classic snake game with XC rewards'
+      description: 'Play a contact over the internet or the local mesh. Moves are private messages.'
     },
-    { 
-      id: 'tictactoe', 
-      name: 'Tic-Tac-Toe', 
-      category: 'Strategy', 
-      xc: 'Win 5XC per game', 
-      players: '8k', 
+    {
+      id: 'snake',
+      name: 'Snake',
+      category: 'Arcade',
+      mode: 'Single-player',
+      xc: 'Small XC per run',
       img: '/icon-192.png',
-      description: 'Play vs AI or friends'
-    },
-    { 
-      id: 'memory', 
-      name: 'Memory Cards', 
-      category: 'Puzzle', 
-      xc: 'Win up to 100XC', 
-      players: '15k', 
-      img: '/icon-192.png',
-      description: 'Test your memory skills'
-    },
-    { 
-      id: 'rps', 
-      name: 'Rock Paper Scissors', 
-      category: 'Quick Play', 
-      xc: 'Win 2XC per round', 
-      players: '25k', 
-      img: '/icon-192.png',
-      description: 'Classic hand game'
+      description: 'Classic snake, played on this device.'
     }
   ];
 
@@ -67,52 +50,6 @@ const GamesView: React.FC<GamesViewProps> = ({ onWinXC, onBack }) => {
     return <TicTacToeGame onWinXC={onWinXC} onBack={handleBackToGames} />;
   }
 
-  if (activeGameId === 'memory') {
-    return (
-      <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
-        <div className="flex justify-between items-center mb-4 border-b border-green-500/30 pb-4">
-          <div className="flex items-center gap-4">
-            <button onClick={handleBackToGames} className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase">back</button>
-            <div>
-              <h2 className="text-xl font-bold">MEMORY CARDS</h2>
-              <p className="text-xs opacity-60">Memory Challenge</p>
-            </div>
-          </div>
-        </div>
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-center">
-            <div className="text-6xl mb-4">🧠</div>
-            <h3 className="text-xl font-bold mb-2">Coming Soon!</h3>
-            <p className="text-sm opacity-60">Memory card game is under development</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (activeGameId === 'rps') {
-    return (
-      <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
-        <div className="flex justify-between items-center mb-4 border-b border-green-500/30 pb-4">
-          <div className="flex items-center gap-4">
-            <button onClick={handleBackToGames} className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase">back</button>
-            <div>
-              <h2 className="text-xl font-bold">ROCK PAPER SCISSORS</h2>
-              <p className="text-xs opacity-60">Quick Play</p>
-            </div>
-          </div>
-        </div>
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-center">
-            <div className="text-6xl mb-4">✂️</div>
-            <h3 className="text-xl font-bold mb-2">Coming Soon!</h3>
-            <p className="text-sm opacity-60">Rock Paper Scissors is under development</p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   // Games list view
   return (
     <div className="flex-1 flex flex-col bg-black text-current font-mono p-3">
@@ -126,10 +63,6 @@ const GamesView: React.FC<GamesViewProps> = ({ onWinXC, onBack }) => {
             <h2 className="text-base font-bold uppercase tracking-tight glow-text truncate">play_lounge.exe</h2>
             <p className="text-[9px] font-bold opacity-50 uppercase tracking-wider mt-0.5 text-white/40 truncate">active_games_directory</p>
           </div>
-        </div>
-        <div className="text-right shrink-0 ml-2">
-          <div className="text-[9px] opacity-40 uppercase tracking-wide">players</div>
-          <div className="text-base font-bold">{games.reduce((sum, game) => sum + parseInt(game.players), 0).toLocaleString()}</div>
         </div>
       </div>
 
@@ -163,7 +96,7 @@ const GamesView: React.FC<GamesViewProps> = ({ onWinXC, onBack }) => {
                 <p className="text-xs opacity-60 mb-2">{game.description}</p>
                 <div className="flex justify-between items-center text-xs gap-2">
                   <span className="text-yellow-400 font-bold truncate">{game.xc}</span>
-                  <span className="opacity-40 shrink-0">{game.players} players</span>
+                  <span className="opacity-40 shrink-0">{game.mode}</span>
                 </div>
               </div>
 
@@ -179,7 +112,7 @@ const GamesView: React.FC<GamesViewProps> = ({ onWinXC, onBack }) => {
       {/* Footer */}
       <div className="mt-3 text-center">
         <p className="text-[9px] opacity-40 uppercase tracking-wide">
-          Play games to earn XC coins • Compete with friends • Unlock achievements
+          Game XC is capped daily · XC is a game score, not money
         </p>
       </div>
     </div>

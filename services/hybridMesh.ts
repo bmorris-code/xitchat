@@ -1,6 +1,7 @@
 // Hybrid Mesh Service - Bluetooth + WebRTC + Broadcast + WiFi P2P + Nostr
 // Automatically chooses best available P2P method and combines them
 
+import { myHandleRaw } from './displayName';
 import { contactPolicy } from './contactPolicy';
 import { workingBluetoothMesh, WorkingMeshNode } from './workingBluetoothMesh';
 import { wifiP2P, WiFiPeer } from './wifiP2P';
@@ -234,7 +235,7 @@ class HybridMeshService {
 
       // Keep native WiFi identity aligned with app profile for peer mapping.
       try {
-        const handle = localStorage.getItem('xitchat_handle') || 'anon';
+        const handle = myHandleRaw();
         const name = localStorage.getItem('xitchat_name') || handle || 'Anonymous';
         wifiP2P.setUserInfo(name, handle.startsWith('@') ? handle : `@${handle}`);
       } catch {
@@ -498,8 +499,11 @@ class HybridMeshService {
       if (connectionType === 'broadcast') return;
 
       // Convert hybrid mesh peer to presence beacon format
+      // Radar shows identities only: use the verified pubkey bound to this
+      // link (signed hello). Unbound transport ids are dropped by the radar.
       const presencePeer = {
-        pubkey: peer.id,
+        pubkey: peer.pubkey || peer.id,
+        handle: peer.handle,
         device: 'mobile' as const,
         role: 'edge' as const,
         caps: [...(connectionType === 'bluetooth' ? ['bluetooth'] as const :
@@ -510,7 +514,6 @@ class HybridMeshService {
         lastSeen: peer.lastSeen,
         ttl: 45, // 45 seconds TTL for mobile peers
         signalStrength: peer.signalStrength,
-        geohash: '11001', // Default geohash for testing
         timestamp: Date.now()
       };
 
@@ -583,7 +586,8 @@ class HybridMeshService {
       if (typeof content === 'string' && content.startsWith('{')) {
         const parsed = JSON.parse(content);
         if (parsed.type === 'buzz_item') {
-          window.dispatchEvent(new CustomEvent('meshBuzzItem', { detail: { ...parsed.data, fromMesh: true } }));
+          // senderPubkey is the verified signer; posts never self-attribute.
+          window.dispatchEvent(new CustomEvent('meshBuzzItem', { detail: { ...parsed.data, fromMesh: true, senderPubkey: from } }));
         }
       }
     } catch {}
@@ -895,7 +899,7 @@ class HybridMeshService {
     try {
       await identityService.init();
       this.rotateHelloNonce();
-      const handle = localStorage.getItem('xitchat_handle') || 'anon';
+      const handle = myHandleRaw();
       const name = localStorage.getItem('xitchat_name') || handle;
       const hello: Record<string, any> = {
         type: 'hello',
@@ -1106,7 +1110,7 @@ class HybridMeshService {
     await identityService.init();
     const sk = identityService.getSecretKey();
 
-    const myHandle = localStorage.getItem('xitchat_handle') || 'anon';
+    const myHandle = myHandleRaw();
     const myName = localStorage.getItem('xitchat_name') || myHandle || 'Anonymous';
     const inner: Record<string, any> = {
       content,
@@ -1314,8 +1318,9 @@ class HybridMeshService {
           }
 
           if (inner.type === 'buzz_item') {
+            // senderPubkey is the verified signer; posts never self-attribute.
             window.dispatchEvent(new CustomEvent('meshBuzzItem', {
-              detail: inner.data
+              detail: { ...inner.data, senderPubkey }
             }));
             return;
           }
@@ -1398,6 +1403,21 @@ class HybridMeshService {
               timestamp: inner.timestamp || Date.now(),
               connectionType
             });
+            return;
+          }
+          if (inner.type === 'xitchat_game') {
+            // Game moves are only taken from private (gift-wrapped) messages;
+            // `from` is the verified sender, never a field from the payload.
+            if (ctx.direct) this.notifyListeners('gameMessage', { from: senderPubkey, data: inner, connectionType });
+            return;
+          }
+          // A complete, independently signed Nostr event (gallery post, trade
+          // listing) carried over the local mesh. Its own signature is checked
+          // here; the author is the event's pubkey, not the mesh sender.
+          if (inner.type === 'signed_event' && inner.event && typeof inner.event === 'object') {
+            if (verifySignedEvent(inner.event)) {
+              window.dispatchEvent(new CustomEvent('meshSignedEvent', { detail: inner.event }));
+            }
             return;
           }
           if (typeof inner.type === 'string') {

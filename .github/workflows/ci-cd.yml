@@ -5,6 +5,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      play_track:
+        description: 'Play track to upload the AAB to (alpha = Closed testing - Alpha)'
+        required: false
+        default: 'alpha'
 
 # Least-privilege permissions
 permissions:
@@ -26,6 +31,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # The secrets context is not allowed in step `if:`; expose a flag instead.
+      HAS_VERCEL: ${{ secrets.VERCEL_TOKEN != '' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -47,11 +55,11 @@ jobs:
         VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
 
     - name: Install Vercel CLI
-      if: secrets.VERCEL_TOKEN
+      if: env.HAS_VERCEL == 'true'
       run: npm install -g vercel
 
     - name: Deploy to Vercel
-      if: secrets.VERCEL_TOKEN
+      if: env.HAS_VERCEL == 'true'
       run: vercel deploy --prod --local-config deploy/vercel.json --token=${{ secrets.VERCEL_TOKEN }}
       env:
         VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
@@ -67,6 +75,8 @@ jobs:
     needs: build-web
     permissions:
       contents: read
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_FILE != '' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -88,7 +98,7 @@ jobs:
         VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
 
     - name: Copy Capacitor web assets to Android
-      run: npx cap sync android
+      run: pnpm --package=@capacitor/cli@6.2.1 dlx cap sync android
 
     - uses: actions/setup-java@v4
       with:
@@ -96,11 +106,11 @@ jobs:
         java-version: ${{ env.JAVA_VERSION }}
 
     - name: Decode Keystore
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       run: echo "${{ secrets.KEYSTORE_FILE }}" | base64 --decode > android/app/release.keystore
 
     - name: Create Keystore Properties
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       run: |
         cat > android/keystore.properties << EOF
         storePassword=${{ secrets.KEYSTORE_PASSWORD }}
@@ -116,11 +126,11 @@ jobs:
       run: cd android && ./gradlew assembleDebug
 
     - name: Build Release APK
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       run: cd android && ./gradlew assembleRelease
 
     - name: Build App Bundle (AAB)
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       run: cd android && ./gradlew bundleRelease
 
     - name: Upload Debug APK
@@ -130,14 +140,14 @@ jobs:
         path: android/app/build/outputs/apk/debug/app-debug.apk
 
     - name: Upload Release APK
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: xitchat-apk
         path: android/app/build/outputs/apk/release/app-release.apk
 
     - name: Upload AAB
-      if: secrets.KEYSTORE_FILE
+      if: env.HAS_KEYSTORE == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: xitchat-aab
@@ -171,8 +181,9 @@ jobs:
         serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_SERVICE_ACCOUNT_JSON }}
         packageName: com.xitchat.app
         releaseFiles: artifacts/app-release.aab
-        track: internal
-        status: completed
+        track: ${{ github.event.inputs.play_track || 'alpha' }}
+        # Uploaded as a draft: review and press "Roll out" in Play Console.
+        status: draft
 
 
 # =========================

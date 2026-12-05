@@ -3,6 +3,7 @@ import { openImagePreview } from '../services/safeDom';
 import { Message, Chat } from '../types';
 import SecureImageView from './SecureImageView';
 import SecureMessageView from './SecureMessageView';
+import MediaGate from './MediaGate';
 import { encryptionService } from '../services/encryptionService';
 import { defangLinks, contactPolicy } from '../services/contactPolicy';
 
@@ -118,6 +119,7 @@ const MessageList: React.FC<MessageListProps> = ({
       return (
         <div className="space-y-2">
           <p className="text-current break-words">{displayText}</p>
+          <MediaGate kind="image">
           <div className="relative group">
             {msg.text?.startsWith('[ENCRYPTED_IMAGE]') ? (
               <SecureImageView
@@ -138,6 +140,7 @@ const MessageList: React.FC<MessageListProps> = ({
               Click to expand
             </div>
           </div>
+          </MediaGate>
         </div>
       );
     }
@@ -146,12 +149,19 @@ const MessageList: React.FC<MessageListProps> = ({
       return (
         <div className="space-y-2">
           <p className="text-current break-words">{displayText}</p>
+          <MediaGate kind="video">
           <div className="relative group">
-            <video src={msg.videoUrl} controls className="max-w-full rounded border border-current border-opacity-30" />
+            <video src={msg.videoUrl} controls preload="none" className="max-w-full rounded border border-current border-opacity-30" />
             <div className="absolute top-2 right-2 bg-black/80 px-2 py-1 rounded text-[8px] uppercase tracking-widest">Video</div>
           </div>
+          </MediaGate>
         </div>
       );
+    }
+
+    // Local command output (/help, /who, ...): keep line breaks.
+    if (msg.senderId === 'system') {
+      return <p className="text-[12px] opacity-70 whitespace-pre-wrap break-words font-mono">{displayText}</p>;
     }
 
     // Plain or encrypted text
@@ -192,7 +202,9 @@ const MessageList: React.FC<MessageListProps> = ({
     // VERIFIED = a contact the user added (invite or safety number). Every
     // accepted message is signed, so a valid signature alone proves nothing
     // about who the sender is.
-    if (contactPolicy.isKnownContact(msg.signerPk)) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
+    if (contactPolicy.isVerified(msg.signerPk || '')) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
+    // Added (invite link) but the safety number was never checked.
+    if (contactPolicy.isKnownContact(msg.signerPk || '')) return { label: 'CONTACT', className: 'text-cyan-300 border-cyan-500/40 bg-cyan-500/10' };
     return { label: 'UNKNOWN SENDER', className: 'text-amber-400 border-amber-500/40 bg-amber-500/10' };
   };
 
@@ -240,7 +252,7 @@ const MessageList: React.FC<MessageListProps> = ({
                   {getVerificationTag(msg)!.label}
                 </span>
               )}
-              {getVerificationTag(msg)?.label === 'UNKNOWN SENDER' && !chat.isRequest && msg.signerPk && onVerifyPeer && (
+              {['UNKNOWN SENDER', 'CONTACT'].includes(getVerificationTag(msg)?.label || '') && !chat.isRequest && msg.signerPk && onVerifyPeer && (
                 <button
                   onClick={() => onVerifyPeer(msg.signerPk!, msg.senderHandle || chat.participant.handle)}
                   className="text-[7px] font-black border px-1 uppercase tracking-tighter ml-1 text-amber-300 border-amber-500/40 bg-amber-500/5 hover:bg-amber-500/10"

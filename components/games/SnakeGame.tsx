@@ -1,11 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { hybridMesh } from '../../services/hybridMesh';
+import { gameRewards } from '../../services/games/gameRewards';
 
 interface SnakeGameProps {
   onWinXC?: (amount: number) => void;
   onBack?: () => void;
-  roomId?: string;
-  isMultiplayer?: boolean;
 }
 
 interface Position {
@@ -36,7 +34,8 @@ const getResponsiveCellSize = () => {
   return 20;
 };
 
-const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultiplayer = false }) => {
+// Snake is single-player and runs entirely on this device.
+const SnakeGame: React.FC<SnakeGameProps> = ({ onBack }) => {
   const [snake, setSnake] = useState<Position[]>([{ x: 10, y: 10 }]);
   const [food, setFood] = useState<Position>({ x: 15, y: 15 });
   const [direction, setDirection] = useState<Position>({ x: 1, y: 0 });
@@ -45,64 +44,8 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
   const [isPlaying, setIsPlaying] = useState(false);
   const [highScore, setHighScore] = useState(0);
   const [cellSize, setCellSize] = useState(CELL_SIZE);
-  const [opponentSnake, setOpponentSnake] = useState<Position[]>([]);
-  const [isMultiplayerActive, setIsMultiplayerActive] = useState(false);
-  const [gameId, setGameId] = useState('');
+  const [lastReward, setLastReward] = useState<string | null>(null);
   const gameLoopRef = useRef<NodeJS.Timeout>();
-
-  // Real-time multiplayer sync
-  const syncGameState = useCallback(() => {
-    if (!isMultiplayer || !roomId) return;
-    
-    const gameState: GameState = {
-      snake,
-      food,
-      score,
-      gameOver,
-      isPlaying
-    };
-    
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'snake_game_update',
-      gameId,
-      state: gameState,
-      timestamp: Date.now()
-    }), roomId);
-  }, [snake, food, score, gameOver, isPlaying, isMultiplayer, roomId, gameId]);
-
-  // Listen for multiplayer updates
-  useEffect(() => {
-    if (!isMultiplayer || !roomId) return;
-    
-    const handleGameMessage = (message: any) => {
-      try {
-        const data = JSON.parse(message.content);
-        if (data.type === 'snake_game_update' && data.gameId === gameId) {
-          setOpponentSnake(data.state.snake);
-        }
-      } catch (error) {
-        console.error('Failed to parse game message:', error);
-      }
-    };
-    
-    const unsubscribe = hybridMesh.subscribe('messageReceived', handleGameMessage);
-    return unsubscribe;
-  }, [isMultiplayer, roomId, gameId]);
-
-  // Initialize multiplayer game
-  const startMultiplayerGame = useCallback(() => {
-    if (!roomId) return;
-    
-    const newGameId = `snake_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    setGameId(newGameId);
-    setIsMultiplayerActive(true);
-    
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'snake_game_invite',
-      gameId: newGameId,
-      timestamp: Date.now()
-    }), roomId);
-  }, [roomId]);
 
   // Update cell size on window resize
   useEffect(() => {
@@ -134,6 +77,16 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
     return newFood;
   }, []);
 
+  // Pay a small, capped XC reward once per finished run.
+  const rewardedRunRef = useRef(false);
+  useEffect(() => {
+    if (!gameOver || rewardedRunRef.current) return;
+    rewardedRunRef.current = true;
+    if (score < 50) { setLastReward(null); return; }
+    const xc = gameRewards.snakeRun(score);
+    setLastReward(xc > 0 ? `+${xc} XC for this run` : 'Daily game XC limit reached');
+  }, [gameOver, score]);
+
   const resetGame = useCallback(() => {
     setSnake([{ x: 10, y: 10 }]);
     setFood({ x: 15, y: 15 });
@@ -141,6 +94,8 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
     setGameOver(false);
     setScore(0);
     setIsPlaying(false);
+    rewardedRunRef.current = false;
+    setLastReward(null);
   }, []);
 
   const moveSnake = useCallback(() => {
@@ -174,24 +129,19 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
         setScore(newScore);
         setFood(generateRandomFood(newSnake));
         
-        // Award XC for milestones
-        if (newScore % 50 === 0 && onWinXC) {
-          onWinXC(Math.floor(newScore / 50));
-        }
       } else {
         newSnake.pop();
       }
 
       return newSnake;
     });
-  }, [direction, food, gameOver, isPlaying, score, generateRandomFood, onWinXC]);
+  }, [direction, food, gameOver, isPlaying, score, generateRandomFood]);
 
   // Game loop
   useEffect(() => {
     if (isPlaying && !gameOver) {
       gameLoopRef.current = setTimeout(() => {
         moveSnake();
-        syncGameState(); // Sync with multiplayer
       }, INITIAL_SPEED);
       return () => {
         if (gameLoopRef.current) {
@@ -199,7 +149,7 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
         }
       };
     }
-  }, [moveSnake, isPlaying, gameOver, syncGameState]);
+  }, [moveSnake, isPlaying, gameOver]);
 
   // Keyboard controls
   useEffect(() => {
@@ -316,7 +266,7 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
           <button onClick={onBack} className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase">back</button>
           <div>
             <h2 className="text-xl font-bold">SNAKE</h2>
-            <p className="text-xs opacity-60">Classic Arcade</p>
+            <p className="text-xs opacity-60">Single-player · on this device</p>
           </div>
         </div>
         <div className="flex items-center gap-4">
@@ -383,24 +333,6 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
 
       {/* Mobile Controls - Fixed at bottom */}
       <div className="md:hidden flex-shrink-0 space-y-4">
-        {/* Multiplayer Toggle */}
-        {isMultiplayer && roomId && (
-          <div className="text-center">
-            <button
-              onClick={startMultiplayerGame}
-              disabled={isMultiplayerActive}
-              className="terminal-btn active px-4 py-2 text-xs border border-green-500/50 bg-green-500/20 text-green-400 disabled:opacity-30"
-            >
-              {isMultiplayerActive ? 'MULTIPLAYER ACTIVE' : 'START MULTIPLAYER'}
-            </button>
-            {isMultiplayerActive && (
-              <div className="text-xs text-green-400 mt-2">
-                🎮 Real-time sync active
-              </div>
-            )}
-          </div>
-        )}
-        
         {/* D-Pad Controls */}
         <div className="flex flex-col items-center gap-2">
           <div className="text-xs opacity-60 mb-2">MOBILE CONTROLS</div>
@@ -460,15 +392,8 @@ const SnakeGame: React.FC<SnakeGameProps> = ({ onWinXC, onBack, roomId, isMultip
           <div className="text-xs opacity-40">
             📱 Mobile: Swipe on board OR use D-Pad
           </div>
-          {isMultiplayerActive && (
-            <div className="text-xs text-green-400 font-bold mt-2">
-              🌐 Multiplayer mode - Real-time sync active
-            </div>
-          )}
-          {score > 0 && score % 50 === 0 && (
-            <div className="text-xs text-yellow-400 font-bold mt-2">
-              🎉 Earned {Math.floor(score / 50)} XC!
-            </div>
+          {lastReward && (
+            <div className="text-xs text-yellow-400 font-bold mt-2">{lastReward}</div>
           )}
         </div>
       </div>

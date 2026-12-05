@@ -37,6 +37,41 @@ export const DEFAULT_ROOMS: DefaultRoom[] = [
   }
 ];
 
+// Mxit-style public rooms for South African cities and campuses.
+// Named rooms are global (not tied to a geohash), PUBLIC, and NOT auto-joined:
+// people pick them from the Rooms list or with /join #name.
+export interface NamedRoom {
+  id: string;          // room-<slug>; the same id /join #<slug> produces
+  slug: string;
+  name: string;
+  description: string;
+  group: 'Cities' | 'Campuses';
+}
+
+const city = (slug: string, name: string, description: string): NamedRoom =>
+  ({ id: `room-${slug}`, slug, name, description, group: 'Cities' });
+const campus = (slug: string, name: string, description: string): NamedRoom =>
+  ({ id: `room-${slug}`, slug, name, description, group: 'Campuses' });
+
+export const SA_ROOMS: NamedRoom[] = [
+  city('joburg', 'Joburg', 'Jozi, Egoli: Johannesburg chat.'),
+  city('pretoria', 'Pretoria', 'Tshwane and surrounds.'),
+  city('capetown', 'Cape Town', 'Mother City chat.'),
+  city('durban', 'Durban', 'eThekwini and the coast.'),
+  city('soweto', 'Soweto', 'Kasi chat for Soweto.'),
+  city('gqeberha', 'Gqeberha', 'Gqeberha (Port Elizabeth) and Nelson Mandela Bay.'),
+  city('bloemfontein', 'Bloemfontein', 'Mangaung and the Free State.'),
+  campus('wits', 'Wits', 'University of the Witwatersrand.'),
+  campus('uj', 'UJ', 'University of Johannesburg.'),
+  campus('uct', 'UCT', 'University of Cape Town.'),
+  campus('up', 'UP', 'University of Pretoria (Tuks).'),
+  campus('stellies', 'Stellies', 'Stellenbosch University.'),
+  campus('ukzn', 'UKZN', 'University of KwaZulu-Natal.'),
+  campus('unisa', 'Unisa', 'University of South Africa: distance learners.')
+];
+
+export const getNamedRoom = (roomId: string): NamedRoom | undefined => SA_ROOMS.find(r => r.id === roomId);
+
 class DefaultRoomsService {
   private hasInitialized = false;
 

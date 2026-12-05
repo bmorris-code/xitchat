@@ -1,312 +1,268 @@
 
+import { myHandleRaw } from '../services/displayName';
 import React, { useState, useEffect, useMemo } from 'react';
-import { getLatestBuzz, BuzzItem } from '../services/hybridAI';
-import { liveIntelligenceFeed, IntelligenceItem } from '../services/liveIntelligenceFeed';
 import { xcEconomy } from '../services/xcEconomy';
-import { hybridMesh } from '../services/hybridMesh';
+import { listenPublicEvents, signTemplate, publishPublicEvent, tagValue, tagValues, coarseGeohash } from '../services/publicEvents';
+import { contactPolicy, defangLinks } from '../services/contactPolicy';
 
-interface Shoutout extends BuzzItem {
+// The Buzz: public posts from real XitChat users only. Every post received is
+// a signed mesh/Nostr event; the author shown is the verified signer, never a
+// name claimed inside the post. There is no AI-generated content here.
+
+type PostCategory = 'NEWS' | 'GOSSIP' | 'UPDATE';
+type FilterCategory = 'ALL' | PostCategory;
+
+interface Shoutout {
   id: string;
-  user: {
-    name: string;
-    handle: string;
-    avatar: string;
-    distance: string;
-  };
-  likes: number;
-  comments: number;
+  snippet: string;
+  category: PostCategory;
+  createdAt: number;
+  authorPubkey: string;
+  user: { name: string; handle: string };
   isLiked?: boolean;
-  commentsList?: Comment[];
+  isMine?: boolean;
 }
 
-interface Comment {
-  id: string;
-  text: string;
-  user: {
-    name: string;
-    handle: string;
-    avatar: string;
+const STORAGE_KEY = 'xitchat_buzz_posts_v1';
+const MAX_POSTS = 200;
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_TEXT = 1000;
+const CATEGORIES: PostCategory[] = ['NEWS', 'GOSSIP', 'UPDATE'];
+
+const cleanText = (v: unknown, max: number) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+
+const prunePosts = (posts: Shoutout[]): Shoutout[] => {
+  const now = Date.now();
+  const seen = new Set<string>();
+  return posts
+    .filter(p => p && p.id && now - p.createdAt < MAX_AGE_MS && !contactPolicy.isBlocked(p.authorPubkey))
+    .filter(p => (seen.has(p.id) ? false : (seen.add(p.id), true)))
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, MAX_POSTS);
+};
+
+const loadPosts = (): Shoutout[] => {
+  try { return prunePosts(JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')); } catch { return []; }
+};
+
+const savePosts = (posts: Shoutout[]) => {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(posts)); } catch { /* storage full */ }
+};
+
+/** Turn a received buzz_item into a post, trusting only the verified signer. */
+const fromMeshItem = (detail: any, myPubkey: string): Shoutout | null => {
+  const authorPubkey = String(detail?.senderPubkey || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(authorPubkey)) return null; // unsigned / unverifiable
+  if (contactPolicy.isBlocked(authorPubkey)) return null;
+  const snippet = cleanText(detail?.snippet, MAX_TEXT);
+  const id = cleanText(detail?.id, 100);
+  if (!snippet || !id) return null;
+  const category = CATEGORIES.includes(detail?.category) ? detail.category : 'GOSSIP';
+  const claimedTs = Number(detail?.createdAt);
+  const createdAt = Number.isFinite(claimedTs) && claimedTs <= Date.now() + 60_000 ? claimedTs : Date.now();
+  const label = contactPolicy.contactLabel(authorPubkey);
+  const claimedHandle = cleanText(detail?.user?.handle, 32);
+  const handle = label || (claimedHandle ? `${claimedHandle.startsWith('@') ? '' : '@'}${claimedHandle}` : `@${authorPubkey.slice(0, 8)}`);
+  return {
+    id: `${authorPubkey.slice(0, 16)}:${id}`, // ids are namespaced by author, so nobody can overwrite another's post
+    snippet,
+    category,
+    createdAt,
+    authorPubkey,
+    user: { name: label || cleanText(detail?.user?.name, 40) || handle, handle },
+    isMine: authorPubkey === myPubkey
   };
-  timestamp: number;
-}
+};
 
-type FilterCategory = 'ALL' | 'NEWS' | 'GOSSIP' | 'UPDATE' | 'AD';
+// Buzz posts are stored (regular) Nostr events so people who open Buzz later
+// still see them; ephemeral mesh events only reached whoever was looking.
+const BUZZ_KIND = 1;
+const BUZZ_TAG = 'xitchat-buzz';
+
+/** A signed buzz event (already signature-checked and block-filtered by publicEvents). */
+const fromEvent = (ev: { id: string; pubkey: string; created_at: number; content: string; tags: string[][] }, myPubkey: string): Shoutout | null => {
+  const authorPubkey = String(ev.pubkey || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(authorPubkey) || contactPolicy.isBlocked(authorPubkey)) return null;
+  const snippet = cleanText(ev.content, MAX_TEXT);
+  if (!snippet) return null;
+  const cat = String(tagValue(ev as any, 'category') || '').toUpperCase();
+  const category = (CATEGORIES as string[]).includes(cat) ? (cat as PostCategory) : 'GOSSIP';
+  const createdAt = Math.min(Number(ev.created_at) * 1000, Date.now());
+  const label = contactPolicy.contactLabel(authorPubkey);
+  const claimed = cleanText(tagValue(ev as any, 'handle'), 32).replace(/^@/, '');
+  const handle = label || (claimed ? `@${claimed}` : `@${authorPubkey.slice(0, 8)}`);
+  return {
+    id: `${authorPubkey.slice(0, 16)}:${ev.id}`,
+    snippet,
+    category,
+    createdAt,
+    authorPubkey,
+    user: { name: label || handle, handle },
+    isMine: authorPubkey === myPubkey
+  };
+};
+
+const timeAgo = (ts: number) => {
+  const m = Math.floor((Date.now() - ts) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`;
+};
 
 interface BuzzViewProps {
   onBack?: () => void;
 }
 
 const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
-  const [shoutouts, setShoutouts] = useState<Shoutout[]>([]);
-  const [intelligenceItems, setIntelligenceItems] = useState<IntelligenceItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const myPubkey = (localStorage.getItem('xitchat_pubkey') || '').toLowerCase();
+  const [shoutouts, setShoutouts] = useState<Shoutout[]>(() => loadPosts());
   const [currentFilter, setCurrentFilter] = useState<FilterCategory>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [showPostModal, setShowPostModal] = useState(false);
   const [newBuzzText, setNewBuzzText] = useState('');
-  const [newBuzzCat, setNewBuzzCat] = useState<FilterCategory>('GOSSIP');
+  const [newBuzzCat, setNewBuzzCat] = useState<PostCategory>('GOSSIP');
   const [showOptionsMenu, setShowOptionsMenu] = useState<string | null>(null);
-  const [showCommentsModal, setShowCommentsModal] = useState<string | null>(null);
-  const [newCommentText, setNewCommentText] = useState('');
   const [showShareModal, setShowShareModal] = useState<string | null>(null);
-  const [showIntelligenceOnly, setShowIntelligenceOnly] = useState(false);
-  const [mutedNodes, setMutedNodes] = useState<Set<string>>(() => {
-    try {
-      const saved = localStorage.getItem('xitchat_muted_buzz_nodes');
-      return saved ? new Set(JSON.parse(saved)) : new Set();
-    } catch { return new Set(); }
-  });
   const [copyToast, setCopyToast] = useState<string | null>(null);
 
-  // Logged-in user info
   const myName = localStorage.getItem('xitchat_name') || 'Anonymous';
-  const myHandle = localStorage.getItem('xitchat_handle') || '@anon';
-  const myAvatar = localStorage.getItem('xitchat_avatar') || '';
+  const rawHandle = myHandleRaw();
+  const myHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
 
-  // Initialize with live intelligence feed
-  useEffect(() => {
-    // Load intelligence feed immediately
-    setIntelligenceItems(liveIntelligenceFeed.getIntelligenceItems());
-
-    // Subscribe to intelligence updates
-    const unsubscribe = liveIntelligenceFeed.subscribe('intelligenceUpdated', (items: IntelligenceItem[]) => {
-      setIntelligenceItems(items);
-    });
-
-    const unsubscribeNew = liveIntelligenceFeed.subscribe('newIntelligence', (item: IntelligenceItem) => {
-      // Trigger transmission toast for new intelligence
-      if (window.dispatchEvent) {
-        const event = new CustomEvent('newTransmission', {
-          detail: {
-            message: `INTEL: ${item.title}`,
-            type: 'system'
-          }
-        });
-        window.dispatchEvent(event);
-      }
-    });
-
-    setShoutouts([]);
-
-    // Listen for mesh buzz items
-    const handleMeshItem = (event: any) => {
-      const newItem = event.detail;
-      setShoutouts(prev => {
-        if (prev.find(s => s.id === newItem.id)) return prev;
-        return [newItem, ...prev];
-      });
-    };
-
-    window.addEventListener('meshBuzzItem', handleMeshItem);
-
-    // Also try to fetch additional content
-    fetchBuzz();
-
-    return () => window.removeEventListener('meshBuzzItem', handleMeshItem);
-  }, []);
-
-  const fetchBuzz = async () => {
-    setLoading(true);
-    try {
-      const buzzItemsRaw = await getLatestBuzz();
-      const buzzItems = Array.isArray(buzzItemsRaw)
-        ? buzzItemsRaw
-        : Array.isArray((buzzItemsRaw as any)?.items)
-          ? (buzzItemsRaw as any).items
-          : [];
-
-      const mapped: Shoutout[] = buzzItems.map((item) => ({
-        ...item,
-        id: item.id || `${Date.now()}-${item.title}`,
-        user: {
-          name: 'Live User',
-          handle: '@live',
-          avatar: '',
-          distance: '--'
-        },
-        likes: 0,
-        comments: 0,
-        isLiked: false
-      }));
-
-      setShoutouts(prev => [...mapped, ...prev]);
-    } catch (error) {
-      console.error('Failed to fetch buzz:', error);
-    } finally {
-      setLoading(false);
-    }
+  const toast = (msg: string) => {
+    setCopyToast(msg);
+    setTimeout(() => setCopyToast(null), 2500);
   };
 
+  const updatePosts = (fn: (prev: Shoutout[]) => Shoutout[]) => {
+    setShoutouts(prev => {
+      const next = prunePosts(fn(prev));
+      savePosts(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const handleMeshItem = (event: any) => {
+      const post = fromMeshItem(event.detail, myPubkey);
+      if (!post) return;
+      updatePosts(prev => (prev.some(p => p.id === post.id) ? prev : [post, ...prev]));
+    };
+    const handlePolicyChange = () => updatePosts(prev => prev); // re-prune after a block
+    // Stored buzz events: the last 7 days on open, then live.
+    const stopListening = listenPublicEvents(
+      { kinds: [BUZZ_KIND], '#t': [BUZZ_TAG], since: Math.floor((Date.now() - MAX_AGE_MS) / 1000), limit: MAX_POSTS },
+      ev => ev.kind === BUZZ_KIND && tagValues(ev as any, 't').includes(BUZZ_TAG),
+      ev => {
+        const post = fromEvent(ev as any, myPubkey);
+        if (!post) return;
+        updatePosts(prev => (prev.some(p => p.id === post.id) ? prev : [post, ...prev]));
+      }
+    );
+    // Older clients still send ephemeral buzz_item mesh messages.
+    window.addEventListener('meshBuzzItem', handleMeshItem);
+    window.addEventListener('contactPolicyChanged', handlePolicyChange);
+    return () => {
+      stopListening();
+      window.removeEventListener('meshBuzzItem', handleMeshItem);
+      window.removeEventListener('contactPolicyChanged', handlePolicyChange);
+    };
+  }, []);
 
   const handleLike = (id: string) => {
-    setShoutouts(prev => prev.map(s => {
-      if (s.id === id) {
-        const wasLiked = s.isLiked;
-        return { ...s, likes: s.isLiked ? s.likes - 1 : s.likes + 1, isLiked: !s.isLiked };
-      }
-      return s;
-    }));
-
-    // Award XC for interaction (only once per post)
-    const shout = shoutouts.find(s => s.id === id);
-    if (shout && !shout.isLiked) {
-      xcEconomy.awardInteraction();
-    }
+    // Likes are a private bookmark on this device; they are not broadcast.
+    const post = shoutouts.find(s => s.id === id);
+    if (post && !post.isLiked && !post.isMine) xcEconomy.awardInteraction();
+    updatePosts(prev => prev.map(s => (s.id === id ? { ...s, isLiked: !s.isLiked } : s)));
   };
 
   const handlePostBuzz = () => {
-    if (!newBuzzText.trim()) return;
-    const item: Shoutout = {
-      id: Date.now().toString(),
-      title: 'Local Signal',
-      time: 'Just now',
-      snippet: newBuzzText,
-      category: newBuzzCat === 'ALL' ? 'GOSSIP' : newBuzzCat,
-      user: {
-        name: myName,
-        handle: myHandle,
-        avatar: myAvatar,
-        distance: '0.0km'
-      },
-      likes: 0,
-      comments: 0,
-      commentsList: []
+    const text = cleanText(newBuzzText, MAX_TEXT);
+    if (!text) return;
+    const tags: string[][] = [['t', BUZZ_TAG], ['category', newBuzzCat], ['handle', myHandle.replace(/^@/, '')]];
+    const area = coarseGeohash();
+    if (area) tags.push(['g', area]);
+    const ev = signTemplate(BUZZ_KIND, text, tags);
+    if (!ev) { toast('Identity not ready yet. Try again in a moment.'); return; }
+    const createdAt = ev.created_at * 1000;
+    const mine: Shoutout = {
+      id: `${(myPubkey || 'local').slice(0, 16)}:${ev.id}`,
+      snippet: text,
+      category: newBuzzCat,
+      createdAt,
+      authorPubkey: myPubkey,
+      user: { name: myName, handle: myHandle },
+      isMine: true
     };
-    setShoutouts(prev => [item, ...prev]);
+    updatePosts(prev => [mine, ...prev]);
 
-    // Broadcast to mesh
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'buzz_item',
-      data: item
-    }));
+    // Public, signed by this device's identity: Nostr relays + local mesh.
+    void publishPublicEvent(ev);
 
     setNewBuzzText('');
     setShowPostModal(false);
-
-    // Award XC for posting buzz
     xcEconomy.awardBuzzPost();
   };
 
-  const handleMuteNode = (handle: string) => {
-    setMutedNodes(prev => {
-      const next = new Set(prev);
-      next.add(handle);
-      localStorage.setItem('xitchat_muted_buzz_nodes', JSON.stringify([...next]));
-      return next;
-    });
+  const handleBlock = (post: Shoutout) => {
+    if (!post.authorPubkey || post.isMine) return;
+    if (!confirm(`Block ${post.user.handle}? Their posts and messages will be hidden.`)) return;
+    contactPolicy.block(post.authorPubkey);
+    updatePosts(prev => prev.filter(p => p.authorPubkey !== post.authorPubkey));
     setShowOptionsMenu(null);
+    toast('Blocked');
+  };
+
+  const handleReport = (post: Shoutout) => {
+    if (!post.authorPubkey || post.isMine) return;
+    if (!confirm(`Report and block ${post.user.handle}?`)) return;
+    const report = {
+      pubkey: post.authorPubkey,
+      handle: post.user.handle,
+      reason: 'Reported Buzz post',
+      reportedAt: Date.now(),
+      messages: shoutouts
+        .filter(p => p.authorPubkey === post.authorPubkey)
+        .map(p => ({ id: p.id, text: p.snippet, timestamp: p.createdAt }))
+    };
+    contactPolicy.saveReport(report);
+    // Hand the report to the user's mail app; nothing is sent automatically.
+    try { window.open(contactPolicy.reportMailto(report), '_blank'); } catch { /* no mail handler */ }
+    contactPolicy.block(post.authorPubkey);
+    updatePosts(prev => prev.filter(p => p.authorPubkey !== post.authorPubkey));
+    setShowOptionsMenu(null);
+    toast('Reported and blocked');
   };
 
   const handleCopyId = (id: string) => {
-    navigator.clipboard.writeText(id).then(() => {
-      setCopyToast('ID copied to clipboard');
-      setTimeout(() => setCopyToast(null), 2000);
-    });
+    navigator.clipboard?.writeText(id).then(() => toast('ID copied'));
     setShowOptionsMenu(null);
   };
 
-  const handleReport = (id: string) => {
-    // Broadcast a report signal over the mesh
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'buzz_report',
-      buzzId: id,
-      reporter: myHandle,
-      timestamp: Date.now()
-    }));
-    setCopyToast('Signal reported to mesh');
-    setTimeout(() => setCopyToast(null), 2000);
-    setShowOptionsMenu(null);
-  };
-
-  const handleComment = (buzzId: string) => {
-    setShowCommentsModal(buzzId);
-  };
-
-  const handlePostComment = () => {
-    if (!newCommentText.trim() || !showCommentsModal) return;
-
-    const newComment: Comment = {
-      id: Date.now().toString(),
-      text: newCommentText,
-      user: {
-        name: 'Symbolic',
-        handle: '@symbolic',
-        avatar: '/icon-192.png'
-      },
-      timestamp: Date.now()
-    };
-
-    setShoutouts(prev => prev.map(shout => {
-      if (shout.id === showCommentsModal) {
-        const commentsList = shout.commentsList || [];
-        return {
-          ...shout,
-          comments: shout.comments + 1,
-          commentsList: [...commentsList, newComment]
-        };
-      }
-      return shout;
-    }));
-
-    setNewCommentText('');
-    setShowCommentsModal(null);
-
-    // Award XC for commenting
-    xcEconomy.awardComment();
-  };
-
-  const handleShare = (buzzId: string) => {
-    setShowShareModal(buzzId);
-  };
-
-  const handleShareAction = (method: string) => {
+  const handleShareAction = (method: 'copy' | 'external') => {
     const buzz = shoutouts.find(s => s.id === showShareModal);
     if (!buzz) return;
-
-    const shareText = `${buzz.snippet} - via XitChat Buzz by ${buzz.user.handle}`;
-
-    switch (method) {
-      case 'copy':
-        navigator.clipboard.writeText(shareText).then(() => {
-          setCopyToast('Copied to clipboard');
-          setTimeout(() => setCopyToast(null), 2000);
-        });
-        break;
-      case 'mesh':
-        hybridMesh.sendMessage(JSON.stringify({
-          type: 'buzz_item',
-          data: buzz
-        }));
-        setCopyToast('Signal broadcast to mesh');
-        setTimeout(() => setCopyToast(null), 2000);
-        break;
-      case 'external':
-        if (navigator.share) {
-          navigator.share({
-            title: buzz.title,
-            text: shareText,
-            url: window.location.href
-          });
-        } else {
-          navigator.clipboard.writeText(shareText);
-        }
-        break;
+    // Shared text keeps links defanged so they are not tappable outside the app.
+    const shareText = `${defangLinks(buzz.snippet)} - via XitChat Buzz by ${buzz.user.handle}`;
+    if (method === 'copy') {
+      navigator.clipboard?.writeText(shareText).then(() => toast('Copied to clipboard'));
+    } else if (navigator.share) {
+      navigator.share({ title: 'XitChat Buzz', text: shareText }).catch(() => {});
+    } else {
+      navigator.clipboard?.writeText(shareText).then(() => toast('Copied to clipboard'));
     }
-
     setShowShareModal(null);
   };
 
   const filteredShoutouts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return shoutouts.filter(s => {
-      if (mutedNodes.has(s.user.handle)) return false;
       const matchesCategory = currentFilter === 'ALL' || s.category === currentFilter;
-      const matchesSearch = !searchQuery.trim() ||
-        s.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.snippet.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.user.handle.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesSearch = !q || s.snippet.toLowerCase().includes(q) || s.user.handle.toLowerCase().includes(q);
       return matchesCategory && matchesSearch;
     });
-  }, [shoutouts, currentFilter, searchQuery, mutedNodes]);
+  }, [shoutouts, currentFilter, searchQuery]);
 
   return (
     <div className="flex-1 flex flex-col pt-0 p-4 sm:p-6 overflow-y-auto bg-black text-current no-scrollbar relative">
@@ -326,7 +282,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
             )}
             <div>
               <h2 className="text-base font-bold uppercase tracking-tighter glow-text">the_buzz.exe</h2>
-              <p className="text-[8px] font-bold opacity-50 uppercase tracking-[0.2em] text-white/40">local_mesh_broadcast</p>
+              <p className="text-[8px] font-bold opacity-50 uppercase tracking-[0.2em] text-white/40">public posts: anyone can read them</p>
             </div>
           </div>
           <button
@@ -340,7 +296,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
 
         {/* Filter Row */}
         <div className="flex gap-2 overflow-x-auto pb-2 no-scrollbar">
-          {['ALL', 'NEWS', 'GOSSIP', 'UPDATE', 'AD'].map((cat) => (
+          {['ALL', 'NEWS', 'GOSSIP', 'UPDATE'].map((cat) => (
             <button
               key={cat}
               onClick={() => setCurrentFilter(cat as FilterCategory)}
@@ -349,7 +305,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                 : 'opacity-40 hover:opacity-100 hover:bg-white/5'
                 }`}
             >
-              <i className={`fa-${cat === 'ALL' ? 'globe' : cat === 'NEWS' ? 'newspaper' : cat === 'GOSSIP' ? 'comments' : cat === 'UPDATE' ? 'refresh' : 'bullhorn'} mr-2`}></i>
+              <i className={`fa-${cat === 'ALL' ? 'globe' : cat === 'NEWS' ? 'newspaper' : cat === 'GOSSIP' ? 'comments' : 'refresh'} mr-2`}></i>
               {cat}
               {currentFilter === cat && (
                 <span className="ml-2 w-1.5 h-1.5 bg-current rounded-full animate-pulse"></span>
@@ -382,15 +338,10 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
       </div>
 
       <div className="max-w-2xl w-full mx-auto space-y-4 pb-20">
-        {loading && shoutouts.length === 0 ? (
-          <div className="py-20 flex flex-col items-center justify-center opacity-30 gap-4">
-            <i className="fa-solid fa-shuttle-space animate-bounce text-4xl"></i>
-            <p className="text-xs font-bold uppercase tracking-widest">polling mesh network...</p>
-          </div>
-        ) : filteredShoutouts.length === 0 ? (
+        {filteredShoutouts.length === 0 ? (
           <div className="py-20 flex flex-col items-center justify-center opacity-30 gap-4 text-center">
             <i className="fa-solid fa-tower-broadcast text-4xl mb-2 animate-pulse"></i>
-            <p className="text-xs font-bold uppercase tracking-widest">no signals found</p>
+            <p className="text-xs font-bold uppercase tracking-widest">{searchQuery || currentFilter !== 'ALL' ? 'no posts match' : 'No posts nearby yet — be the first'}</p>
             {searchQuery && <p className="text-[10px] opacity-40 mt-1">try a different frequency</p>}
             {!searchQuery && (
               <button
@@ -407,30 +358,24 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
               <div className="flex justify-between items-start mb-4">
                 <div className="flex items-center gap-4">
                   <div className="w-12 h-12 border border-current border-opacity-30 overflow-hidden shrink-0">
-                    {shout.user.avatar ? (
-                      <img src={shout.user.avatar} className="w-full h-full object-cover grayscale opacity-50 group-hover:opacity-100 transition-all" alt="" />
-                    ) : (
-                      <div className="w-full h-full bg-gray-600 flex items-center justify-center text-white text-xs">
-                        {shout.user.name?.charAt(0)?.toUpperCase() || '?'}
-                      </div>
-                    )}
+                    <div className="w-full h-full bg-gray-700 flex items-center justify-center text-white text-xs">
+                      {shout.user.name?.charAt(0)?.toUpperCase() || '?'}
+                    </div>
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
                       <h4 className="text-base font-bold tracking-tight text-white">&lt;{shout.user.name}&gt;</h4>
-                      {(shout.user.distance.includes('0.') || shout.user.distance === '0.0km') && (
-                        <i className="fa-solid fa-circle-check text-[10px] text-[#00ff41]" title="Verified Location"></i>
+                      <span className="text-[8px] opacity-40">{shout.user.handle}</span>
+                      {!shout.isMine && !contactPolicy.isKnownContact(shout.authorPubkey) && (
+                        <span className="text-[7px] font-black border px-1 uppercase tracking-tighter text-amber-400 border-amber-500/40">unknown sender</span>
                       )}
-                      <span className="text-[8px] font-bold border border-current border-opacity-40 px-1 uppercase tracking-widest text-white/40">
-                        {shout.user.distance}
-                      </span>
                     </div>
                     <div className="flex items-center gap-2 mt-1">
                       <span className={`text-[7px] border px-1 font-black ${shout.category === 'AD' ? 'border-amber-500 text-amber-500 bg-amber-500/10' : 'border-current border-opacity-40 text-white/40'
                         }`}>
                         {shout.category}
                       </span>
-                      <p className="text-[9px] font-bold opacity-30 uppercase text-white/30">{shout.time || 'now'}</p>
+                      <p className="text-[9px] font-bold opacity-30 uppercase text-white/30">{timeAgo(shout.createdAt)}</p>
                     </div>
                   </div>
                 </div>
@@ -443,23 +388,27 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                   </button>
                   {showOptionsMenu === shout.id && (
                     <div className="absolute right-0 top-full mt-2 w-44 bg-black border border-current z-50 animate-in fade-in slide-in-from-top-2 shadow-2xl">
-                      <button
-                        onClick={(e) => { e.stopPropagation(); handleReport(shout.id); }}
-                        className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 flex items-center gap-3 text-red-400 hover:text-red-300"
-                      >
-                        <i className="fa-solid fa-flag"></i> report signal
-                      </button>
+                      {!shout.isMine && (
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleReport(shout); }}
+                          className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 flex items-center gap-3 text-red-400 hover:text-red-300"
+                        >
+                          <i className="fa-solid fa-flag"></i> report
+                        </button>
+                      )}
+                      {!shout.isMine && (
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleBlock(shout); }}
+                          className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 flex items-center gap-3 text-amber-400 hover:text-amber-300"
+                        >
+                          <i className="fa-solid fa-ban"></i> block
+                        </button>
+                      )}
                       <button
                         onClick={(e) => { e.stopPropagation(); handleCopyId(shout.id); }}
-                        className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 flex items-center gap-3"
+                        className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 border-t border-current border-opacity-20 flex items-center gap-3"
                       >
                         <i className="fa-solid fa-link"></i> copy id
-                      </button>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); handleMuteNode(shout.user.handle); }}
-                        className="w-full p-3 text-[10px] font-bold uppercase tracking-widest text-left hover:bg-white/10 border-t border-current border-opacity-20 flex items-center gap-3 text-amber-400 hover:text-amber-300"
-                      >
-                        <i className="fa-solid fa-volume-xmark"></i> mute node
                       </button>
                     </div>
                   )}
@@ -468,28 +417,21 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
 
               <div className="mb-6">
                 <p className="text-sm leading-relaxed text-white/70 italic group-hover:text-white transition-colors">
-                  &gt; {shout.snippet}
+                  &gt; {shout.isMine || contactPolicy.isKnownContact(shout.authorPubkey) ? shout.snippet : defangLinks(shout.snippet)}
                 </p>
               </div>
 
               <div className="flex items-center gap-6 pt-4 border-t border-current border-opacity-10">
                 <button
                   onClick={(e) => { e.stopPropagation(); handleLike(shout.id); }}
+                  title="Save to your liked posts (only you see this)"
                   className={`flex items-center gap-2 text-[10px] font-bold transition-all ${shout.isLiked ? 'text-red-500 glow-text scale-110' : 'opacity-40 hover:opacity-100 text-white/60'
                     }`}
                 >
                   <i className={`fa-${shout.isLiked ? 'solid' : 'regular'} fa-heart`}></i>
-                  <span>{shout.likes}</span>
                 </button>
                 <button
-                  onClick={(e) => { e.stopPropagation(); handleComment(shout.id); }}
-                  className="flex items-center gap-2 text-[10px] font-bold opacity-40 hover:opacity-100 text-white/60"
-                >
-                  <i className="fa-solid fa-comment"></i>
-                  <span>{shout.comments}</span>
-                </button>
-                <button
-                  onClick={(e) => { e.stopPropagation(); handleShare(shout.id); }}
+                  onClick={(e) => { e.stopPropagation(); setShowShareModal(shout.id); }}
                   className="flex items-center gap-2 text-[9px] font-bold opacity-40 hover:opacity-100 text-white/60 ml-auto uppercase tracking-widest hover:text-[#00ff41]"
                 >
                   <i className="fa-solid fa-share-nodes"></i>
@@ -524,7 +466,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                   {['NEWS', 'GOSSIP', 'UPDATE'].map(c => (
                     <button
                       key={c}
-                      onClick={() => setNewBuzzCat(c as FilterCategory)}
+                      onClick={() => setNewBuzzCat(c as PostCategory)}
                       className={`terminal-btn px-4 h-8 text-[9px] font-bold uppercase tracking-widest ${newBuzzCat === c ? 'active' : 'opacity-40'}`}
                     >
                       {c}
@@ -539,7 +481,8 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                   value={newBuzzText}
                   onChange={(e) => setNewBuzzText(e.target.value)}
                   className="w-full bg-black border border-current border-opacity-30 p-4 text-xs font-mono text-white focus:outline-none focus:border-opacity-100 min-h-[120px]"
-                  placeholder="type your broadcast message here..."
+                  placeholder="Public post: anyone on XitChat can read it."
+                  maxLength={1000}
                 ></textarea>
               </div>
 
@@ -549,58 +492,6 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                 className="terminal-btn active w-full py-4 uppercase font-bold text-xs tracking-[0.3em] shadow-lg disabled:opacity-20"
               >
                 transmit_signal
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Comments Modal */}
-      {showCommentsModal && (
-        <div className="fixed inset-0 z-[100] bg-black/90 backdrop-blur-sm flex items-center justify-center p-6 animate-in fade-in">
-          <div className="max-w-md w-full border-2 border-current bg-[#050505] p-8 shadow-[0_0_50px_currentColor] max-h-[80vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-6">
-              <h3 className="text-xl font-bold uppercase tracking-widest glow-text">comments</h3>
-              <button onClick={() => setShowCommentsModal(null)} className="text-xl font-bold hover:text-white transition-colors">X</button>
-            </div>
-
-            {/* Comments List */}
-            <div className="space-y-4 mb-6 max-h-60 overflow-y-auto">
-              {shoutouts.find(s => s.id === showCommentsModal)?.commentsList?.map(comment => (
-                <div key={comment.id} className="border border-current border-opacity-10 p-3 bg-black/50">
-                  <div className="flex items-center gap-3 mb-2">
-                    <div className="w-8 h-8 border border-current border-opacity-30 overflow-hidden">
-                      <img src={comment.user.avatar} className="w-full h-full object-cover grayscale" alt="" />
-                    </div>
-                    <div>
-                      <p className="text-sm font-bold">{comment.user.name}</p>
-                      <p className="text-[8px] opacity-40">{comment.user.handle}</p>
-                    </div>
-                  </div>
-                  <p className="text-xs text-white/70">{comment.text}</p>
-                </div>
-              )) || (
-                  <p className="text-center opacity-40 text-sm">no comments yet</p>
-                )}
-            </div>
-
-            {/* Add Comment */}
-            <div className="space-y-4">
-              <div>
-                <p className="text-[10px] font-bold opacity-30 uppercase tracking-widest mb-2">add_comment</p>
-                <textarea
-                  value={newCommentText}
-                  onChange={(e) => setNewCommentText(e.target.value)}
-                  className="w-full bg-black border border-current border-opacity-30 p-3 text-xs font-mono text-white focus:outline-none focus:border-opacity-100 min-h-[80px]"
-                  placeholder="type your comment here..."
-                ></textarea>
-              </div>
-              <button
-                onClick={handlePostComment}
-                disabled={!newCommentText.trim()}
-                className="terminal-btn active w-full py-3 uppercase font-bold text-xs tracking-[0.3em] shadow-lg disabled:opacity-20"
-              >
-                post_comment
               </button>
             </div>
           </div>
@@ -619,7 +510,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
             <div className="space-y-4">
               <div className="p-4 border border-current border-opacity-20 bg-black">
                 <p className="text-xs font-mono text-white/80 leading-relaxed italic">
-                  {shoutouts.find(s => s.id === showShareModal)?.snippet}
+                  {defangLinks(shoutouts.find(s => s.id === showShareModal)?.snippet || '')}
                 </p>
                 <p className="text-[8px] opacity-40 mt-2">
                   — {shoutouts.find(s => s.id === showShareModal)?.user.handle}
@@ -633,13 +524,6 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
                 >
                   <i className="fa-solid fa-copy"></i>
                   <span className="text-sm font-bold">copy to clipboard</span>
-                </button>
-                <button
-                  onClick={() => handleShareAction('mesh')}
-                  className="w-full p-3 border border-current border-opacity-20 text-left hover:bg-white/5 transition-colors flex items-center gap-3"
-                >
-                  <i className="fa-solid fa-share-nodes"></i>
-                  <span className="text-sm font-bold">share to mesh network</span>
                 </button>
                 <button
                   onClick={() => handleShareAction('external')}

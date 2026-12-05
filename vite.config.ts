@@ -1,7 +1,10 @@
 import path from 'path';
+import { readFileSync } from 'fs';
 import { defineConfig, loadEnv, type UserConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
+
+const appVersion: string = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')).version;
 
 // Production builds get a strict script-src: no inline scripts, no eval.
 // (Dev keeps 'unsafe-inline' because Vite/React refresh inject an inline preamble.)
@@ -112,6 +115,8 @@ export default defineConfig(({ mode }: { mode: string }): UserConfig => {
 
     define: {
       'process.env': {},
+      // App version shown in the UI comes from package.json, so it can't drift.
+      __APP_VERSION__: JSON.stringify(appVersion),
     },
 
     resolve: {

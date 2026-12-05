@@ -25,7 +25,12 @@ const MediaGallery: React.FC<MediaGalleryProps> = ({
         openImagePreview(img.url, img.caption, `${img.category ?? ''} • ${img.size ?? ''}`, 'z-[300]');
     };
 
-    const savedImages = JSON.parse(localStorage.getItem('xitchat_gallery_images') || '[]');
+    // Your gallery: legacy local images plus your own shared posts.
+    const readList = (key: string) => { try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+    const savedImages = [
+        ...readList('xitchat_gallery_v2').filter((i: any) => i?.mine),
+        ...readList('xitchat_gallery_images')
+    ].filter((i: any, idx: number, arr: any[]) => i?.url && arr.findIndex(o => o.id === i.id) === idx);
 
     return (
         <div className="absolute inset-x-0 bottom-0 top-0 bg-black bg-opacity-90 z-50 p-6 flex flex-col animate-in fade-in duration-300">

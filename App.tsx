@@ -5,10 +5,11 @@ import { INITIAL_CHATS } from './constants';
 import { streamXitBotResponse, hybridAI } from './services/hybridAI';
 import { meshDataSync } from './services/meshDataSync';
 import { hybridMesh } from './services/hybridMesh';
+import { meshService } from './services/meshService';
 import { enhancedDiscovery } from './services/enhancedDiscovery';
 import { realtimeRadar, RadarPeer } from './services/realtimeRadar';
 import { presenceBeacon } from './services/presenceBeacon';
-import { xcEconomy } from './services/xcEconomy';
+import { xcEconomy, XC_DISCLAIMER } from './services/xcEconomy';
 import { realTorService } from './services/realTorService';
 import { realPowService } from './services/realPowService';
 import { realMarketplaceService } from './services/realMarketplaceService';
@@ -27,9 +28,7 @@ import Onboarding from './components/Onboarding';
 import MarketplaceView from './components/MarketplaceView';
 import ProfileView from './components/ProfileView';
 import NodeShopView from './components/NodeShopView';
-import MeshMarketplaceView from './components/MeshMarketplaceView';
 import QRDiscovery from './components/QRDiscovery';
-import JoeBankerView from './components/JoeBankerView';
 import XCDashboard from './components/XCDashboard';
 import GalleryView from './components/GalleryView';
 import NativeFeaturesView from './components/NativeFeaturesView';
@@ -40,7 +39,12 @@ import { persistChats, loadPersistedChats } from './services/chatPersistence';
 import { defaultRoomsService } from './services/defaultRooms';
 import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/installFlow';
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
+import InvitePanel from './components/InvitePanel';
 import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
+import { displayHandle } from './services/displayName';
+import { gameSession } from './services/games/gameSession';
+import { resolveRecipient, roomIdFromName, cleanNick, loadSavedContacts, type ChatCommand } from './services/chatCommands';
+import { nip19 } from 'nostr-tools';
 import GemmaSetupView from './components/GemmaSetupView';
 import {
   GEMMA_MODEL_URL,
@@ -118,7 +122,7 @@ const App: React.FC = () => {
   const [bootLogs, setBootLogs] = useState<string[]>([]);
   const [showGemmaSetup, setShowGemmaSetup] = useState(false);
   const [theme, setTheme] = useState<'green' | 'amber' | 'cyan' | 'red'>('green');
-  const [balance, setBalance] = useState(1240);
+  const [balance, setBalance] = useState(() => xcEconomy.getBalance());
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [transmissions, setTransmissions] = useState<Array<{ id: string, message: string, type: 'buzz' | 'chat' | 'system' | 'update', timestamp: number }>>([]);
@@ -162,6 +166,9 @@ const App: React.FC = () => {
       return false;
     }
   }, []);
+
+  // Multiplayer games listen for private invites/moves from app start.
+  useEffect(() => { gameSession.start(); }, []);
 
   // XC Economy
   useEffect(() => {
@@ -386,6 +393,12 @@ const App: React.FC = () => {
           setRealTransportGuard({ blocked: false, reason: '' });
         }
 
+        // Keep BLE/Wi-Fi Direct alive in the background (Android foreground service).
+        // Only once onboarding is done; native side also checks BLE permissions + the user toggle.
+        if (hasRealLocalTransport && localStorage.getItem('xitchat_onboarded') === 'true') {
+          meshService.startIfEnabled().catch(() => {});
+        }
+
         handshakePersistence.startBackgroundMaintenance();
 
         meshUnsubscribers.push(hybridMesh.subscribe('messageReceived', (message) => {
@@ -438,7 +451,7 @@ const App: React.FC = () => {
             const handshakeNode = handshakePersistence.recordHandshake({
               id: senderId,
               name: message.senderName || 'Unknown Node',
-              handle: message.senderHandle || `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`,
+              handle: displayHandle(senderId, message.senderHandle),
               avatar: '/icon-192.png',
               connectionType: handshakeType
             });
@@ -471,10 +484,7 @@ const App: React.FC = () => {
                 const radarPeer = radarPeersRef.current.find(p => p.id === senderId);
                 const meshPeer = hybridMesh.getPeers().find(p => p.id === senderId);
                 const participantId = senderId;
-                const participantHandle =
-                  contactPolicy.contactLabel(senderId) ||
-                  message.senderHandle || radarPeer?.handle || meshPeer?.handle ||
-                  `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`;
+                const participantHandle = displayHandle(senderId, message.senderHandle || radarPeer?.handle || meshPeer?.handle);
                 const participantName =
                   message.senderName || radarPeer?.name || meshPeer?.name || 'Unknown Node';
 
@@ -506,7 +516,7 @@ const App: React.FC = () => {
               const newMessage: Message = {
                 id: message.id || Math.random().toString(36).substr(2, 9),
                 senderId,
-                senderHandle: message.senderHandle || targetChat.participant.handle,
+                senderHandle: displayHandle(senderId, message.senderHandle || targetChat.participant.handle),
                 text: message.content,
                 timestamp: message.timestamp || Date.now(),
                 imageUrl: message.imageUrl,
@@ -515,7 +525,7 @@ const App: React.FC = () => {
                 signerPk: message.signerPk || senderId,
                 // "Verified" means a contact the user added, not merely a valid
                 // signature: every accepted message is signed, strangers included.
-                verified: contactPolicy.isKnownContact(senderId),
+                verified: contactPolicy.isVerified(senderId),
                 via: message.connectionType
               };
 
@@ -529,7 +539,7 @@ const App: React.FC = () => {
                   id: senderId || targetChat.participant.id,
                   // A saved contact name wins over the handle the sender claims.
                   name: contactPolicy.contactLabel(senderId) || message.senderName || targetChat.participant.name,
-                  handle: contactPolicy.contactLabel(senderId) || message.senderHandle || targetChat.participant.handle
+                  handle: displayHandle(senderId, message.senderHandle || targetChat.participant.handle)
                 },
                 messages: [...targetChat.messages, newMessage],
                 lastMessage: message.content,
@@ -943,7 +953,16 @@ const App: React.FC = () => {
 
   const checkOnboardingStatus = () => {
     const onboarded = localStorage.getItem('xitchat_onboarded');
-    const savedHandle = localStorage.getItem('xitchat_handle');
+    let savedHandle = localStorage.getItem('xitchat_handle');
+    const needsNamePrompt = !savedHandle || savedHandle === 'symbolic';
+    // Every user used to start as "@symbolic", so everyone on the radar and in
+    // rooms looked identical. Give each a distinct default from their key.
+    if (needsNamePrompt) {
+      const pk = localStorage.getItem('xitchat_pubkey') || '';
+      const suffix = /^[0-9a-f]{64}$/i.test(pk) ? pk.slice(0, 6) : Math.random().toString(36).slice(2, 8);
+      savedHandle = `user${suffix}`;
+      localStorage.setItem('xitchat_handle', savedHandle);
+    }
     const savedAvatar = localStorage.getItem('xitchat_avatar');
     const savedMood = localStorage.getItem('xitchat_mood');
     const savedUplinkCore = localStorage.getItem('xitchat_uplink_core');
@@ -959,7 +978,7 @@ const App: React.FC = () => {
 
     if (!onboarded) {
       setShowOnboarding(true);
-    } else if (!savedHandle || savedHandle === 'symbolic') {
+    } else if (needsNamePrompt) {
       setView('profile');
     } else {
       setView('chats');
@@ -975,6 +994,10 @@ const App: React.FC = () => {
     // This call adds Bluetooth + WiFi Direct without re-subscribing everything.
     // Native transports (Bluetooth/WiFi Direct) are started as part of hybridMesh.initialize()
     
+    // Permissions were granted during onboarding — start the background mesh service
+    // (no-op on web; respects the "Keep mesh running in background" toggle).
+    meshService.startIfEnabled().catch(() => {});
+
     try {
       await defaultRoomsService.initializeDefaultRooms();
     } catch (error) {
@@ -989,7 +1012,7 @@ const App: React.FC = () => {
       const knownKeys = [
         'xitchat_onboarded', 'xitchat_handle', 'xitchat_name', 'xitchat_pubkey',
         'xitchat_avatar', 'xitchat_mood', 'xitchat_uplink_core', 'xitchat_auth_pin',
-        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images',
+        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images', 'xitchat_gallery_v2', 'xitchat_gallery_likes_v1', 'xitchat_trade_v2',
         'xitchat_intelligence_feed', 'xitchat_message_ack', 'xitchat_muted_buzz_nodes',
         'xitchat_geohash_discovery', 'nostr_pubkey', 'identity_secp256k1_sk_hex_v1',
         'mesh_data_store', 'mesh_node_statuses', 'mesh_permissions', 'mesh_transactions',
@@ -1088,6 +1111,9 @@ const App: React.FC = () => {
     }
     setView('chats');
   };
+
+  // ── /msg: open the chat, then send once it is the active chat ─────────────
+  const pendingCommandSendRef = useRef<{ participantId: string; text: string } | null>(null);
 
   // ── Message requests: accept / block / report ─────────────────────────────
   const handleAcceptRequest = useCallback((chatId: string) => {
@@ -1294,6 +1320,16 @@ const App: React.FC = () => {
     }
   }, [activeChatId, myHandle, nostrConnected, nostrPeers, setMessageDeliveryState]);
 
+  // Deliver a /msg body once its chat is active (declared after handleSendMessage).
+  useEffect(() => {
+    const pending = pendingCommandSendRef.current;
+    if (!pending || !activeChatId) return;
+    const active = chats.find(c => c.id === activeChatId);
+    if (active?.participant.id !== pending.participantId) return;
+    pendingCommandSendRef.current = null;
+    void handleSendMessage(pending.text);
+  }, [activeChatId, chats, handleSendMessage]);
+
   const handleDeleteMessage = useCallback(async (messageId: string) => {
     if (!activeChatId) return;
     
@@ -1403,27 +1439,33 @@ const App: React.FC = () => {
       if (itemTheme) setTheme(itemTheme as any);
       alert(`PURCHASE_COMPLETE: ${name} added to your inventory!`);
     } else {
-      alert('INSUFFICIENT_XC: Please earn more XC coins by participating in the app!');
+      alert(`NOT ENOUGH XC: earn points with daily logins, posts and games. ${XC_DISCLAIMER}`);
     }
   };
 
-  const handleMarketplaceContact = (handle: string) => {
+  // Trade board "contact seller": a private chat keyed by the seller's
+  // verified identity key (never by handle). Nothing is sent automatically.
+  const handleMarketplaceContact = (pubkey: string, label: string) => {
+    if (!/^[0-9a-f]{64}$/i.test(pubkey)) return;
     const user: User = {
-      id: `node-${handle}`, name: handle.substring(1), handle,
-      avatar: '/icon-192.png', status: 'Online', mood: 'Trading on the BBS.'
+      id: pubkey.toLowerCase(),
+      name: label.replace(/^@/, '') || `Peer ${pubkey.slice(0, 8)}`,
+      handle: label.startsWith('@') ? label : `@${pubkey.slice(0, 8)}`,
+      avatar: '/icon-192.png', status: 'Online', mood: 'Local Trade'
     };
-    handleOpenChat(user as User);
-    setTimeout(() => {
-      handleSendMessage(`Yo ${handle}, I saw your post on the BBS. Is it still available?`);
-    }, 500);
+    handleOpenChat(user);
   };
 
   const handleNostrPeerChat = (peer: NostrPeer) => {
+    // Chats are keyed by the raw pubkey (never `nostr-<id>`), so messages from
+    // this person land in the same chat and sending routes by verified key.
+    const pk = String(peer.publicKey || peer.id || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
     const user: User = {
-      id: `nostr-${peer.id}`,
+      id: pk,
       name: peer.name || 'Nostr User',
-      handle: peer.nip05 || `@${peer.id.substring(0, 8)}`,
-      avatar: peer.picture || '/icon-192.png',
+      handle: displayHandle(pk, peer.name),
+      avatar: '/icon-192.png', // remote profile pictures are not loaded into chats
       status: 'Online',
       mood: peer.about || 'Connected via Nostr'
     };
@@ -1444,11 +1486,10 @@ const App: React.FC = () => {
     switch (view) {
       case 'apps':
         const services = [
-          { id: 'buzz', icon: 'fa-rss', label: 'The Buzz', color: 'text-amber-400', desc: 'Local news and gossip feed.' },
+          { id: 'buzz', icon: 'fa-rss', label: 'The Buzz', color: 'text-amber-400', desc: 'Public posts from people on XitChat. Anyone can read them.' },
           { id: 'marketplace', icon: 'fa-users-viewfinder', label: 'Local Trade', color: 'text-green-400', desc: 'Community board for real items & meetups.' },
-          { id: 'joebanker', icon: 'fa-piggy-bank', label: 'JoeBanker', color: 'text-[#00ff41]', desc: 'Manage your XC units.' },
-          { id: 'xc_dashboard', icon: 'fa-coins', label: 'XC Economy', color: 'text-yellow-400', desc: 'View your XC balance and transactions.' },
-          { id: 'tradepost', icon: 'fa-shop', label: 'Node Shop', color: 'text-cyan-400', desc: 'Official digital skins and node gear.' },
+          { id: 'xc_dashboard', icon: 'fa-coins', label: 'XC Points', color: 'text-yellow-400', desc: 'Your XC game points, streak and achievements. No cash value.' },
+          { id: 'tradepost', icon: 'fa-shop', label: 'Node Shop', color: 'text-cyan-400', desc: 'Spend XC points on themes and skins.' },
           { id: 'games', icon: 'fa-gamepad', label: 'Play Lounge', color: 'text-purple-400', desc: 'Retro arcade and gaming.' },
           { id: 'gallery', icon: 'fa-images', label: 'Pics Gallery', color: 'text-orange-400', desc: 'Shared node transmissions.' },
           { id: 'nostr', icon: 'fa-globe', label: 'Nostr Network', color: 'text-violet-400', desc: 'Discover global peers on the Nostr network.' },
@@ -1485,7 +1526,8 @@ const App: React.FC = () => {
       case 'rooms': return <RoomsView onJoinRoom={(roomId) => { handleJoinRoom(roomId); setView('chats'); }} />;
       case 'games': return <GamesView onWinXC={(amount) => { xcEconomy.addXC(amount, 'Game winnings', 'games'); setBalance(xcEconomy.getBalance()); }} onBack={() => setView('apps')} />;
       case 'tradepost': return <NodeShopView balance={balance} onBuyItem={handleBuyItem} currentTheme={theme} onBack={() => setView('apps')} />;
-      case 'joebanker': return <JoeBankerView onBack={() => setView('apps')} />;
+      case 'joebanker': // JoeBanker was merged into XC Points
+        return <XCDashboard balance={balance} onBack={() => setView('apps')} />;
       case 'xc_dashboard': return <XCDashboard balance={balance} onBack={() => setView('apps')} />;
       case 'gallery': return <GalleryView onBack={() => setView('apps')} />;
       case 'native': return <NativeFeaturesView onBack={() => setView('apps')} />;
@@ -1659,6 +1701,46 @@ const App: React.FC = () => {
     }
   };
 
+  // ── Slash commands that act across the app (/join, /msg, /nick) ─────────
+  const handleChatCommand = async (cmd: ChatCommand, _chat: Chat): Promise<string | null> => {
+    switch (cmd.name) {
+      case 'join': {
+        const roomId = roomIdFromName(cmd.args[0] || '');
+        if (!roomId) return 'usage: /join #room';
+        await geohashChannels.joinChannel(roomId);
+        handleJoinRoom(roomId);
+        return null;
+      }
+      case 'msg': {
+        const [targetArg, ...words] = cmd.args;
+        const text = words.join(' ').trim();
+        const resolved = resolveRecipient(targetArg || '', loadSavedContacts(), (npub) => {
+          const decoded = nip19.decode(npub);
+          return decoded.type === 'npub' ? String(decoded.data) : null;
+        });
+        if (!resolved.ok) return resolved.error;
+        const label = resolved.label || contactPolicy.contactLabel(resolved.pubkey);
+        handleOpenChat({
+          id: resolved.pubkey,
+          name: label || `Peer ${resolved.pubkey.slice(0, 8)}`,
+          handle: label?.startsWith('@') ? label : `@${(label || resolved.pubkey.slice(0, 8)).replace(/^@/, '')}`,
+          avatar: '/icon-192.png',
+          status: 'Online'
+        });
+        if (text) pendingCommandSendRef.current = { participantId: resolved.pubkey, text };
+        return null;
+      }
+      case 'nick': {
+        const nick = cleanNick(cmd.rest);
+        if (!nick) return 'usage: /nick name (letters, numbers, _; at least 2)';
+        handleHandleChange(nick);
+        return `you are now @${nick}`;
+      }
+      default:
+        return `/${cmd.name} is not available here.`;
+    }
+  };
+
   if (isBooting) {
     return (
       <div className="h-full w-full bg-black flex items-center justify-center p-6 font-mono overflow-hidden">
@@ -1757,6 +1839,7 @@ const App: React.FC = () => {
                 onClose={isMobile ? () => handleChatSelect(null) : undefined}
                 className={isMobile ? 'flex-1' : ''}
                 onAcceptRequest={handleAcceptRequest}
+                onChatCommand={handleChatCommand}
                 onBlockSender={handleBlockSender}
                 onReportSender={handleReportSender}
                 nostrRecipient={activeChat?.participant.id || undefined /* resolved to a verified pubkey in hybridMesh; non-pubkey ids (bots) send nothing */}
@@ -1792,10 +1875,7 @@ const App: React.FC = () => {
             <div className="max-w-md w-full border-2 border-current bg-[#050505] p-8 shadow-[0_0_50px_currentColor] text-center">
               <h3 className="text-xl font-bold uppercase tracking-widest mb-6 glow-text">invite_peer.exe</h3>
               <p className="text-xs opacity-60 mb-8 italic">Scan your surroundings for active mesh nodes or share your node ID.</p>
-              <div className="p-4 border border-current border-dashed mb-8">
-                <p className="text-[10px] opacity-40 uppercase tracking-[0.3em] mb-2">your_node_id</p>
-                <p className="text-lg font-black text-white">48F2-A812-{myHandle.toUpperCase()}</p>
-              </div>
+              <InvitePanel />
               <button onClick={() => setShowInviteModal(false)} className="terminal-btn active w-full py-4 uppercase font-bold text-xs tracking-widest">close_scanner</button>
             </div>
           </div>

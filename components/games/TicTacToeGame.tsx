@@ -1,378 +1,241 @@
-import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { hybridMesh } from '../../services/hybridMesh';
+import React, { useEffect, useMemo, useState } from 'react';
+import { gameSession, type GameContact } from '../../services/games/gameSession';
+import { aiMove, emptyBoard, isTerminal, markToMove, winnerOf, type Board, type GameState } from '../../services/games/tictactoeLogic';
+import { gameRewards } from '../../services/games/gameRewards';
 
 interface TicTacToeGameProps {
+  /** Kept for compatibility; rewards now go through gameRewards (rate-limited). */
   onWinXC?: (amount: number) => void;
   onBack?: () => void;
-  roomId?: string;
-  isMultiplayer?: boolean;
 }
 
-type Player = 'X' | 'O' | null;
-type Board = Player[];
-type GameState = {
-  board: Board;
-  currentPlayer: Player;
-  winner: Player;
-  isDraw: boolean;
-  score: { X: number; O: number };
+type Mode = 'menu' | 'solo' | 'online';
+
+const STATUS_TEXT: Record<string, string> = {
+  invited: 'Invite sent: waiting for them to accept',
+  incoming: 'They invited you',
+  won: 'You won',
+  lost: 'You lost',
+  draw: 'Draw',
+  declined: 'Invite declined',
+  resigned: 'You resigned',
+  opponent_resigned: 'Opponent resigned',
+  expired: 'Game expired'
 };
 
-const TicTacToeGame: React.FC<TicTacToeGameProps> = ({ onWinXC, onBack, roomId, isMultiplayer = false }) => {
-  const [board, setBoard] = useState<Board>(Array(9).fill(null));
-  const [currentPlayer, setCurrentPlayer] = useState<Player>('X');
-  const [winner, setWinner] = useState<Player>(null);
-  const [isDraw, setIsDraw] = useState(false);
-  const [score, setScore] = useState({ X: 0, O: 0 });
-  const [gameMode, setGameMode] = useState<'solo' | 'multiplayer'>('solo');
-  const [isAIThinking, setIsAIThinking] = useState(false);
-  const [isMultiplayerActive, setIsMultiplayerActive] = useState(false);
-  const [gameId, setGameId] = useState('');
-  const [myPlayer, setMyPlayer] = useState<Player>('X');
-  const [opponentConnected, setOpponentConnected] = useState(false);
+const BoardGrid: React.FC<{
+  board: Board;
+  winLine?: number[];
+  canPlay: (i: number) => boolean;
+  onPlay: (i: number) => void;
+}> = ({ board, winLine, canPlay, onPlay }) => (
+  <div className="grid grid-cols-3 gap-2 max-w-xs mx-auto w-full">
+    {board.map((cell, i) => (
+      <button
+        key={i}
+        onClick={() => canPlay(i) && onPlay(i)}
+        disabled={!canPlay(i)}
+        aria-label={`cell ${i + 1}${cell ? `: ${cell}` : ''}`}
+        className={`aspect-square border-2 border-green-500/50 flex items-center justify-center font-bold
+          min-h-[80px] min-w-[80px] text-3xl md:text-2xl transition-all active:scale-95
+          ${canPlay(i) ? 'hover:bg-green-500/20 cursor-pointer' : 'cursor-default'}
+          ${cell === 'X' ? 'text-blue-400 bg-blue-500/20' : ''}
+          ${cell === 'O' ? 'text-red-400 bg-red-500/20' : ''}
+          ${winLine?.includes(i) ? 'animate-pulse border-yellow-400' : ''}`}
+      >
+        {cell}
+      </button>
+    ))}
+  </div>
+);
 
-  // Real-time multiplayer sync
-  const syncGameState = useCallback(() => {
-    if (!isMultiplayer || !roomId || !isMultiplayerActive) return;
-    
-    const gameState: GameState = {
-      board,
-      currentPlayer,
-      winner,
-      isDraw,
-      score
-    };
-    
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'tictactoe_game_update',
-      gameId,
-      state: gameState,
-      myPlayer,
-      timestamp: Date.now()
-    }), roomId);
-  }, [board, currentPlayer, winner, isDraw, score, myPlayer, isMultiplayer, roomId, isMultiplayerActive, gameId]);
+const TicTacToeGame: React.FC<TicTacToeGameProps> = ({ onBack }) => {
+  const [mode, setMode] = useState<Mode>('menu');
+  const [games, setGames] = useState<GameState[]>([]);
+  const [activeGameId, setActiveGameId] = useState<string | null>(null);
+  const [contacts, setContacts] = useState<GameContact[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  // Listen for multiplayer updates
+  // Solo vs computer (local only)
+  const [soloBoard, setSoloBoard] = useState<Board>(emptyBoard());
+  const [soloResult, setSoloResult] = useState<string | null>(null);
+
   useEffect(() => {
-    if (!isMultiplayer || !roomId) return;
-    
-    const handleGameMessage = (message: any) => {
-      try {
-        const data = JSON.parse(message.content);
-        if (data.type === 'tictactoe_game_update' && data.gameId === gameId) {
-          setBoard(data.state.board);
-          setCurrentPlayer(data.state.currentPlayer);
-          setWinner(data.state.winner);
-          setIsDraw(data.state.isDraw);
-          setScore(data.state.score);
-          setOpponentConnected(true);
-        } else if (data.type === 'tictactoe_invite' && !isMultiplayerActive) {
-          // Auto-join game invites
-          setGameId(data.gameId);
-          setMyPlayer('O');
-          setIsMultiplayerActive(true);
-          setOpponentConnected(true);
-        }
-      } catch (error) {
-        console.error('Failed to parse game message:', error);
-      }
-    };
-    
-    const unsubscribe = hybridMesh.subscribe('messageReceived', handleGameMessage);
-    return unsubscribe;
-  }, [isMultiplayer, roomId, gameId, isMultiplayerActive]);
-
-  // Initialize multiplayer game
-  const startMultiplayerGame = useCallback(() => {
-    if (!roomId) return;
-    
-    const newGameId = `tictactoe_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    setGameId(newGameId);
-    setMyPlayer('X');
-    setIsMultiplayerActive(true);
-    setOpponentConnected(false);
-    
-    hybridMesh.sendMessage(JSON.stringify({
-      type: 'tictactoe_invite',
-      gameId: newGameId,
-      timestamp: Date.now()
-    }), roomId);
-  }, [roomId]);
-
-  const checkDraw = useCallback((board: Board): boolean => {
-    return board.every(cell => cell !== null);
+    gameSession.start();
+    setContacts(gameSession.contacts());
+    return gameSession.subscribe(setGames);
   }, []);
 
-  const checkWinner = useCallback((board: Board): Player | null => {
-    const lines = [
-      [0, 1, 2], [3, 4, 5], [6, 7, 8], // Rows
-      [0, 3, 6], [1, 4, 7], [2, 5, 8], // Columns
-      [0, 4, 8], [2, 4, 6] // Diagonals
-    ];
+  const active = useMemo(() => games.find(g => g.gameId === activeGameId) || null, [games, activeGameId]);
+  const incoming = games.filter(g => g.status === 'incoming');
+  const ongoing = games.filter(g => g.status === 'active' || g.status === 'invited');
+  const finished = games.filter(g => isTerminal(g.status)).slice(0, 5);
 
-    for (const line of lines) {
-      const [a, b, c] = line;
-      const cellA = board[a];
-      const cellB = board[b];
-      const cellC = board[c];
-      if (cellA && cellA === cellB && cellB === cellC) {
-        return cellA;
-      }
+  // ── Solo ───────────────────────────────────────────────────────────────
+  const playSolo = (i: number) => {
+    if (soloResult || soloBoard[i]) return;
+    const b = soloBoard.slice();
+    b[i] = 'X';
+    let w = winnerOf(b);
+    if (!w && b.every(Boolean)) { setSoloBoard(b); setSoloResult('Draw'); return; }
+    if (w) {
+      setSoloBoard(b);
+      const xc = gameRewards.soloWin();
+      setSoloResult(xc > 0 ? `You won! +${xc} XC` : 'You won! (daily XC limit reached)');
+      return;
     }
-    return null;
-  }, []);
-
-  const minimax = useCallback((board: Board, depth: number, isMaximizing: boolean): number => {
-    const winner = checkWinner(board);
-    if (winner === 'O') return -10 + depth;
-    if (winner === 'X') return 10 - depth;
-    if (checkDraw(board)) return 0;
-
-    if (depth === 0) return 0;
-
-    let bestScore: number = isMaximizing ? -Infinity : Infinity;
-
-    for (let i = 0; i < 9; i++) {
-      if (board[i] === null) {
-        board[i] = isMaximizing ? 'X' : 'O';
-        const score = minimax(board, depth - 1, !isMaximizing);
-        board[i] = null;
-        bestScore = isMaximizing ? Math.max(bestScore, score) : Math.min(bestScore, score);
-      }
-    }
-
-    return bestScore;
-  }, [checkWinner, checkDraw]);
-
-  const getAIMove = useCallback((board: Board): number => {
-    let bestScore = -Infinity;
-    let bestMove = -1;
-
-    for (let i = 0; i < 9; i++) {
-      if (board[i] === null) {
-        board[i] = 'O';
-        const score = minimax(board, 3, false);
-        board[i] = null;
-        
-        if (score > bestScore) {
-          bestScore = score;
-          bestMove = i;
-        }
-      }
-    }
-
-    return bestMove;
-  }, [minimax]);
-
-  const makeMove = useCallback((index: number) => {
-    if (board[index] !== null || winner !== null || isDraw) return;
-    
-    // Check if it's my turn in multiplayer
-    if (isMultiplayerActive && currentPlayer !== myPlayer) return;
-    
-    const newBoard = [...board];
-    newBoard[index] = currentPlayer;
-    setBoard(newBoard);
-
-    const gameWinner = checkWinner(newBoard);
-    if (gameWinner) {
-      setWinner(gameWinner);
-      const newScore = { ...score, [gameWinner]: score[gameWinner] + 1 };
-      setScore(newScore);
-      
-      // Award XC for winning
-      if (gameWinner === 'X' && gameMode === 'solo' && onWinXC) {
-        onWinXC(5);
-      }
-    } else if (checkDraw(newBoard)) {
-      setIsDraw(true);
-    } else {
-      setCurrentPlayer(currentPlayer === 'X' ? 'O' : 'X');
-      
-      // AI move in solo mode
-      if (gameMode === 'solo' && currentPlayer === 'O') {
-        setIsAIThinking(true);
-        setTimeout(() => {
-          const aiMove = getAIMove(newBoard);
-          makeMove(aiMove);
-          setIsAIThinking(false);
-        }, 500);
-      }
-    }
-    
-    // Sync multiplayer game state
-    syncGameState();
-  }, [board, currentPlayer, winner, isDraw, score, gameMode, myPlayer, isMultiplayerActive, checkWinner, checkDraw, getAIMove, onWinXC, syncGameState]);
-
-  const resetGame = () => {
-    setBoard(Array(9).fill(null));
-    setCurrentPlayer('X');
-    setWinner(null);
-    setIsDraw(false);
-    setIsAIThinking(false);
+    const ai = aiMove(b, 'O');
+    if (ai >= 0) b[ai] = 'O';
+    w = winnerOf(b);
+    setSoloBoard(b);
+    if (w) setSoloResult('Computer won');
+    else if (b.every(Boolean)) setSoloResult('Draw');
   };
 
-  const switchMode = () => {
-    resetGame();
-    setGameMode(gameMode === 'solo' ? 'multiplayer' : 'solo');
+  // ── Online ─────────────────────────────────────────────────────────────
+  const invite = async (pk: string) => {
+    const g = await gameSession.invite(pk);
+    if (!g) { setNotice('Could not invite: you can only play contacts or accepted message requests.'); return; }
+    setActiveGameId(g.gameId);
+    setNotice(null);
   };
 
-  const getStatusMessage = () => {
-    if (winner) {
-      return `Player ${winner} Wins!`;
-    }
-    if (isDraw) {
-      return "It's a Draw!";
-    }
-    if (isAIThinking) {
-      return "AI is thinking...";
-    }
-    if (gameMode === 'solo') {
-      return currentPlayer === 'X' ? 'Your turn' : 'AI turn';
-    }
-    return `Player ${currentPlayer}'s turn`;
+  const play = async (i: number) => {
+    if (!active) return;
+    const err = await gameSession.move(active.gameId, i);
+    if (err) setNotice(err === 'not_your_turn' ? 'Not your turn yet.' : `Move not allowed (${err}).`);
+    else setNotice(null);
   };
 
-  const getScoreColor = (player: Player) => {
-    return player === 'X' ? 'text-blue-400' : 'text-red-400';
-  };
-
-  return (
-    <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
-      {/* Header */}
-      <div className="flex justify-between items-center mb-4 border-b border-green-500/30 pb-4">
-        <div className="flex items-center gap-4">
-          <button onClick={onBack} className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase">back</button>
-          <div>
-            <h2 className="text-xl font-bold">TIC-TAC-TOE</h2>
-            <p className="text-xs opacity-60">Classic Strategy</p>
-          </div>
-        </div>
-        <button 
-          onClick={switchMode}
-          className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase"
-        >
-          {gameMode === 'solo' ? 'VS AI' : '2 PLAYER'}
-        </button>
-      </div>
-
-      {/* Scores */}
-      <div className="flex justify-center gap-8 mb-4">
-        <div className="text-center">
-          <div className={`text-2xl font-bold ${getScoreColor('X')}`}>X</div>
-          <div className="text-sm opacity-60">Player</div>
-          <div className="text-lg font-bold">{score.X}</div>
-        </div>
-        <div className="text-center">
-          <div className={`text-2xl font-bold ${getScoreColor('O')}`}>O</div>
-          <div className="text-sm opacity-60">{gameMode === 'solo' ? 'AI' : 'Player'}</div>
-          <div className="text-lg font-bold">{score.O}</div>
+  const header = (title: string, sub: string, back: () => void) => (
+    <div className="flex justify-between items-center mb-4 border-b border-green-500/30 pb-4">
+      <div className="flex items-center gap-4">
+        <button onClick={back} className="terminal-btn text-xs px-2 py-1 h-8 min-h-0 uppercase">back</button>
+        <div>
+          <h2 className="text-xl font-bold">{title}</h2>
+          <p className="text-xs opacity-60">{sub}</p>
         </div>
       </div>
+    </div>
+  );
 
-      {/* Game Status */}
-      <div className="text-center mb-4 space-y-2">
-        <div className="text-lg font-bold">
-          {getStatusMessage()}
+  if (mode === 'solo') {
+    return (
+      <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
+        {header('TIC-TAC-TOE', 'You (X) vs computer (O), on this device', () => setMode('menu'))}
+        <div className="text-center text-lg font-bold mb-4">{soloResult || 'Your turn'}</div>
+        <div className="flex-1 flex items-center justify-center">
+          <BoardGrid board={soloBoard} winLine={winnerOf(soloBoard)?.line} canPlay={i => !soloResult && !soloBoard[i]} onPlay={playSolo} />
         </div>
-        
-        {/* Multiplayer Status */}
-        {isMultiplayerActive && (
-          <div className="text-xs space-y-1">
-            <div className="text-green-400">
-              🌐 Multiplayer Mode Active
-            </div>
-            <div className="opacity-60">
-              You are: <span className={myPlayer === 'X' ? 'text-blue-400' : 'text-red-400'}>{myPlayer}</span>
-            </div>
-            <div className={opponentConnected ? 'text-green-400' : 'text-yellow-400'}>
-              {opponentConnected ? '👤 Opponent Connected' : '⏳ Waiting for opponent...'}
-            </div>
+        <div className="mt-4 text-center">
+          <button onClick={() => { setSoloBoard(emptyBoard()); setSoloResult(null); }} className="terminal-btn active px-6 py-3 text-sm font-bold uppercase">
+            new game
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'online' && active) {
+    const opponentName = gameSession.nameOf(active.opponent);
+    const myTurn = active.status === 'active' && markToMove(active.moveNo) === active.myMark;
+    const statusLine = active.status === 'active'
+      ? (myTurn ? `Your turn (you are ${active.myMark})` : `Waiting for ${opponentName}…`)
+      : STATUS_TEXT[active.status] || active.status;
+    return (
+      <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
+        {header('TIC-TAC-TOE', `vs ${opponentName} · private, end-to-end encrypted`, () => setActiveGameId(null))}
+        <div className="text-center text-lg font-bold mb-2">{statusLine}</div>
+        {notice && <div className="text-center text-xs text-amber-400 mb-2">{notice}</div>}
+        {active.status === 'incoming' && (
+          <div className="flex justify-center gap-2 mb-4">
+            <button onClick={() => gameSession.accept(active.gameId)} className="terminal-btn active px-4 py-2 text-xs uppercase font-bold">accept</button>
+            <button onClick={() => gameSession.decline(active.gameId)} className="terminal-btn px-4 py-2 text-xs uppercase font-bold text-red-400">decline</button>
           </div>
         )}
-        
-        {/* Multiplayer Toggle */}
-        {isMultiplayer && roomId && (
-          <div className="mt-2">
-            <button
-              onClick={startMultiplayerGame}
-              disabled={isMultiplayerActive}
-              className="terminal-btn active px-4 py-2 text-xs border border-green-500/50 bg-green-500/20 text-green-400 disabled:opacity-30"
-            >
-              {isMultiplayerActive ? 'GAME IN PROGRESS' : 'START MULTIPLAYER'}
+        <div className="flex-1 flex items-center justify-center">
+          <BoardGrid board={active.board} winLine={active.winLine} canPlay={i => myTurn && !active.board[i]} onPlay={play} />
+        </div>
+        <div className="mt-4 flex justify-center gap-2">
+          {active.status === 'active' && (
+            <button onClick={() => { if (confirm('Resign this game?')) gameSession.resign(active.gameId); }} className="terminal-btn px-4 py-2 text-xs uppercase font-bold text-red-400">
+              resign
             </button>
-          </div>
-        )}
-      </div>
-
-      {/* Game Board */}
-      <div className="flex-1 flex items-center justify-center">
-        <div className="grid grid-cols-3 gap-2 max-w-xs mx-auto w-full">
-          {board.map((cell, index) => (
+          )}
+          {isTerminal(active.status) && active.status !== 'expired' && (
             <button
-              key={index}
-              onClick={() => makeMove(index)}
-              disabled={cell !== null || winner !== null || isDraw || isAIThinking || (isMultiplayerActive && currentPlayer !== myPlayer)}
-              className={`
-                aspect-square border-2 border-green-500/50 
-                flex items-center justify-center text-2xl md:text-xl font-bold
-                transition-all duration-200 active:scale-95
-                ${cell === null && !isMultiplayerActive ? 'hover:bg-green-500/20 cursor-pointer' : ''}
-                ${cell === null && isMultiplayerActive && currentPlayer === myPlayer ? 'hover:bg-green-500/20 cursor-pointer' : ''}
-                ${cell === null && isMultiplayerActive && currentPlayer !== myPlayer ? 'cursor-not-allowed opacity-60' : ''}
-                ${cell === 'X' ? 'text-blue-400 bg-blue-500/20' : ''}
-                ${cell === 'O' ? 'text-red-400 bg-red-500/20' : ''}
-                ${winner && cell === winner ? 'animate-pulse' : ''}
-                min-h-[80px] md:min-h-[80px] min-w-[80px] md:min-w-[80px]
-                text-3xl md:text-2xl
-              `}
+              onClick={async () => { const g = await gameSession.rematch(active.gameId); if (g) setActiveGameId(g.gameId); }}
+              className="terminal-btn active px-4 py-2 text-xs uppercase font-bold"
             >
-              {cell}
+              rematch
             </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Controls */}
-      <div className="mt-4 text-center space-y-2">
-        <button
-          onClick={resetGame}
-          className="terminal-btn active px-6 py-3 text-sm font-bold uppercase min-h-[44px] min-w-[120px]"
-        >
-          New Game
-        </button>
-        
-        {/* Win Messages */}
-        {winner && gameMode === 'solo' && winner === 'X' && (
-          <div className="text-xs text-yellow-400 font-bold">
-            🎉 Earned 5 XC!
-          </div>
-        )}
-        
-        {winner && isMultiplayerActive && winner === myPlayer && (
-          <div className="text-xs text-green-400 font-bold">
-            🎉 You won! +5 XC
-          </div>
-        )}
-        
-        {winner && isMultiplayerActive && winner !== myPlayer && (
-          <div className="text-xs text-red-400 font-bold">
-            😔 Opponent won
-          </div>
-        )}
-        
-        {/* Mobile Instructions */}
-        <div className="text-xs opacity-40 md:hidden space-y-1">
-          <div>📱 Tap any cell to play</div>
-          {isMultiplayerActive && (
-            <div>⏳ Wait for your turn (You are {myPlayer})</div>
           )}
         </div>
-        
-        {/* Desktop Instructions */}
-        <div className="text-xs opacity-40 hidden md:block">
-          💻 Click any cell to play
-        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'online') {
+    const row = (g: GameState) => (
+      <button key={g.gameId} onClick={() => setActiveGameId(g.gameId)}
+        className="w-full text-left border border-green-500/30 p-3 hover:bg-green-500/10 flex justify-between gap-2">
+        <span className="truncate">{gameSession.nameOf(g.opponent)}</span>
+        <span className="text-xs opacity-60 shrink-0">
+          {g.status === 'active' ? (markToMove(g.moveNo) === g.myMark ? 'your turn' : 'their turn') : (STATUS_TEXT[g.status] || g.status)}
+        </span>
+      </button>
+    );
+    return (
+      <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4 overflow-y-auto">
+        {header('TIC-TAC-TOE', 'Play a contact · moves are private messages', () => setMode('menu'))}
+        {notice && <div className="text-xs text-amber-400 mb-3">{notice}</div>}
+        {incoming.length > 0 && (
+          <section className="mb-4 space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-widest text-amber-400">invites ({incoming.length})</h3>
+            {incoming.map(row)}
+          </section>
+        )}
+        {ongoing.length > 0 && (
+          <section className="mb-4 space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-widest">games</h3>
+            {ongoing.map(row)}
+          </section>
+        )}
+        <section className="mb-4 space-y-2">
+          <h3 className="text-xs font-bold uppercase tracking-widest">invite a contact</h3>
+          {contacts.length === 0 ? (
+            <p className="text-xs opacity-60">
+              No contacts yet. Add someone with an invite link, or accept their message request, then invite them here.
+            </p>
+          ) : contacts.map(c => (
+            <div key={c.pubkey} className="flex items-center justify-between border border-green-500/20 p-3 gap-2">
+              <span className="truncate">{c.name}</span>
+              <button onClick={() => invite(c.pubkey)} className="terminal-btn px-3 py-1 text-xs uppercase font-bold shrink-0">invite</button>
+            </div>
+          ))}
+        </section>
+        {finished.length > 0 && (
+          <section className="space-y-2 opacity-70">
+            <h3 className="text-xs font-bold uppercase tracking-widest">recent</h3>
+            {finished.map(row)}
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  // Menu
+  return (
+    <div className="flex-1 flex flex-col bg-black text-green-400 font-mono p-4">
+      {header('TIC-TAC-TOE', 'Classic strategy', () => onBack?.())}
+      <div className="flex-1 flex flex-col items-center justify-center gap-3 max-w-xs mx-auto w-full">
+        <button onClick={() => setMode('solo')} className="terminal-btn active w-full py-3 text-sm font-bold uppercase">vs computer</button>
+        <button onClick={() => setMode('online')} className="terminal-btn w-full py-3 text-sm font-bold uppercase">
+          play a contact{incoming.length > 0 ? ` (${incoming.length} invite${incoming.length > 1 ? 's' : ''})` : ''}
+        </button>
+        <p className="text-[10px] opacity-50 text-center mt-2">
+          Contact games work over the internet and the local mesh. Wins earn a little XC, up to {gameRewards.remainingToday()} more today.
+        </p>
       </div>
     </div>
   );

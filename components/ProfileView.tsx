@@ -4,12 +4,15 @@ import { meshDataSync } from '../services/meshDataSync';
 import { realTorService } from '../services/realTorService';
 import { realPowService } from '../services/realPowService';
 import { nostrService } from '../services/nostrService';
+import { nip19 } from 'nostr-tools';
 import { releaseInfo } from '../services/releaseInfo';
-import { trustStore, type VerifiedPeer } from '../services/trustStore';
-import { contactPolicy } from '../services/contactPolicy';
+import { trustStore } from '../services/trustStore';
+import { dataSaver, useDataSaver } from '../services/dataSaver';
+import { contactPolicy, type ContactEntry } from '../services/contactPolicy';
 import { downloadApk } from '../services/installFlow';
 
 import { localMeshRelay } from '../services/localMeshRelay';
+import { meshService, type MeshServiceStatus } from '../services/meshService';
 
 interface ProfileViewProps {
   myHandle: string;
@@ -29,7 +32,7 @@ interface ProfileViewProps {
   installPrompt?: any;
   isInstalled?: boolean;
   onInstallApp?: () => void;
-  onMessagePeer?: (peer: VerifiedPeer) => void;
+  onMessagePeer?: (peer: { pubkey: string; label?: string }) => void;
 }
 
 const ProfileView: React.FC<ProfileViewProps> = ({
@@ -95,7 +98,12 @@ const ProfileView: React.FC<ProfileViewProps> = ({
   const [powStats, setPowStats] = useState<any>(null);
   const [showNostrKeys, setShowNostrKeys] = useState(false);
   const [nostrKeys, setNostrKeys] = useState({ pub: '' });
-  const [verifiedPeers, setVerifiedPeers] = useState<VerifiedPeer[]>([]);
+  const npub = (() => {
+    try { return /^[0-9a-f]{64}$/i.test(nostrKeys.pub) ? nip19.npubEncode(nostrKeys.pub.toLowerCase()) : ''; } catch { return ''; }
+  })();
+  // Added contacts and verified ones (verified = safety number checked).
+  const [verifiedPeers, setVerifiedPeers] = useState<ContactEntry[]>([]);
+  const dataSaverOn = useDataSaver();
   const [blockedKeys, setBlockedKeys] = useState<string[]>(() => contactPolicy.listBlocked());
   const [showVerifiedPeers, setShowVerifiedPeers] = useState(false);
   // Load saved uplink core from localStorage
@@ -110,7 +118,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
       pub: nostrService.getPublicKey() || ''
     });
 
-    void trustStore.list().then(setVerifiedPeers);
+    setVerifiedPeers(contactPolicy.listContacts());
   }, []);
 
   // Initialize TOR and POW services
@@ -198,6 +206,22 @@ const ProfileView: React.FC<ProfileViewProps> = ({
     }, 2000); // Debounce Nostr updates
     return () => clearTimeout(timeoutId);
   }, [myHandle, myAvatar, myMood, theme, uplinkCore]);
+
+  // Background mesh (Android foreground service) — hidden on web/iOS
+  const bgMeshSupported = meshService.isSupported();
+  const [bgMesh, setBgMesh] = useState<MeshServiceStatus | null>(null);
+  useEffect(() => {
+    if (!bgMeshSupported) return;
+    let alive = true;
+    const refresh = () => meshService.status().then(st => { if (alive) setBgMesh(st); });
+    refresh();
+    const id = setInterval(refresh, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, [bgMeshSupported]);
+  const handleBgMeshToggle = async (on: boolean) => {
+    const st = on ? await meshService.start() : await meshService.stop();
+    setBgMesh({ ...st, enabled: on });
+  };
 
   // TOR toggle handler
   const handleTorToggle = async (enabled: boolean) => {
@@ -348,8 +372,17 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="bg-[#080808] border border-current border-opacity-20 p-4 space-y-2">
                   <p className="text-[8px] font-bold opacity-30 uppercase tracking-widest text-white/40">public_key (npub)</p>
                   <div className="flex items-center gap-2">
-                    <code className="text-[10px] text-white opacity-80 break-all flex-1">{nostrKeys.pub}</code>
-                    <button onClick={() => copyToClipboard(nostrKeys.pub)} className="text-current hover:scale-110 transition-transform">
+                    <code className="text-[10px] text-white opacity-80 break-all flex-1">{npub || '…'}</code>
+                    {npub && (
+                      <button onClick={() => copyToClipboard(npub)} className="text-current hover:scale-110 transition-transform" title="Copy npub">
+                        <i className="fa-solid fa-copy"></i>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[8px] font-bold opacity-30 uppercase tracking-widest text-white/40 pt-2">hex</p>
+                  <div className="flex items-center gap-2">
+                    <code className="text-[9px] text-white opacity-50 break-all flex-1">{nostrKeys.pub}</code>
+                    <button onClick={() => copyToClipboard(nostrKeys.pub)} className="text-current hover:scale-110 transition-transform" title="Copy hex key">
                       <i className="fa-solid fa-copy"></i>
                     </button>
                   </div>
@@ -362,12 +395,12 @@ const ProfileView: React.FC<ProfileViewProps> = ({
         {/* Verified Contacts */}
         <div className="space-y-4 border-t border-current border-opacity-10 pt-10">
           <div className="flex justify-between items-center">
-            <h4 className="text-[10px] font-bold uppercase tracking-[0.3em] text-[#006600]">VERIFIED_CONTACTS</h4>
+            <h4 className="text-[10px] font-bold uppercase tracking-[0.3em] text-[#006600]">CONTACTS</h4>
             <button
               onClick={async () => {
                 const next = !showVerifiedPeers;
                 setShowVerifiedPeers(next);
-                if (next) setVerifiedPeers(await trustStore.list());
+                if (next) setVerifiedPeers(contactPolicy.listContacts());
               }}
               className="text-[9px] uppercase font-bold text-current opacity-60 hover:opacity-100"
             >
@@ -379,7 +412,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="space-y-2 animate-in slide-in-from-top-2 duration-300">
               {verifiedPeers.length === 0 ? (
                 <div className="bg-[#080808] border border-current border-opacity-20 p-4">
-                  <p className="text-[10px] opacity-50">No verified contacts yet.</p>
+                  <p className="text-[10px] opacity-50">No contacts yet. Add people with an invite link or QR code.</p>
                   <p className="text-[9px] opacity-40 mt-2">
                     Verify peers from chat by tapping <span className="text-amber-300">UNKNOWN SENDER</span> → <span className="text-amber-300">VERIFY</span>.
                   </p>
@@ -389,11 +422,15 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                   <div key={peer.pubkey} className="bg-[#080808] border border-current border-opacity-20 p-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-[10px] font-bold uppercase tracking-widest text-white/70 truncate">
-                        {peer.label || 'verified_peer'}
+                        {peer.label || `@${peer.pubkey.slice(0, 8)}`}{' '}
+                        <span className={peer.verified ? 'text-[#00ff41]' : 'text-cyan-300'}>
+                          [{peer.verified ? 'verified' : 'contact'}]
+                        </span>
                       </p>
                       <p className="text-[9px] opacity-40 break-all">{peer.pubkey}</p>
                       <p className="text-[8px] opacity-30 uppercase tracking-widest mt-1">
-                        verified: {new Date(peer.verifiedAt).toLocaleDateString()}
+                        {peer.verified ? 'safety number checked' : 'added: not verified yet'}
+                        {peer.addedAt ? ` · ${new Date(peer.addedAt).toLocaleDateString()}` : ''}
                       </p>
                     </div>
                     <div className="flex gap-2 shrink-0">
@@ -407,9 +444,10 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                     )}
                     <button
                       onClick={async () => {
-                        if (!confirm('Remove verification for this peer?')) return;
+                        if (!confirm('Remove this contact?')) return;
+                        contactPolicy.removeContact(peer.pubkey);
                         await trustStore.unverify(peer.pubkey);
-                        setVerifiedPeers(await trustStore.list());
+                        setVerifiedPeers(contactPolicy.listContacts());
                       }}
                       className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold"
                     >
@@ -543,6 +581,46 @@ const ProfileView: React.FC<ProfileViewProps> = ({
               ))}
             </div>
           </div >
+
+          {/* Data saver */}
+          <div className="space-y-4">
+            <h4 className="text-[10px] font-bold opacity-40 uppercase tracking-[0.2em] text-current">data saver</h4>
+            <div className="flex gap-3">
+              {([false, true] as const).map(on => (
+                <button
+                  key={String(on)}
+                  onClick={() => { dataSaver.setEnabled(on); }}
+                  className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all ${dataSaverOn === on ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'}`}
+                >
+                  {on ? 'saver on' : 'saver off'}
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] opacity-40">When on, photos and videos only load when you tap them.</p>
+          </div>
+
+          {/* Background mesh (Android only) */}
+          {bgMeshSupported && (
+            <div className="space-y-4">
+              <h4 className="text-[10px] font-bold opacity-40 uppercase tracking-[0.2em] text-current">keep mesh running in background</h4>
+              <div className="flex gap-3">
+                {([true, false] as const).map(on => (
+                  <button
+                    key={String(on)}
+                    onClick={() => { handleBgMeshToggle(on); }}
+                    aria-pressed={(bgMesh?.enabled ?? true) === on}
+                    className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all ${(bgMesh?.enabled ?? true) === on ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'}`}
+                  >
+                    {on ? 'background on' : 'background off'}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] opacity-40">
+                Keeps Bluetooth and Wi-Fi Direct connected with the screen off so nearby messages still arrive. Shows a quiet notification while running.
+                {bgMesh?.running ? ` Active · ${bgMesh.nearby} nearby${bgMesh.waiting ? ` · ${bgMesh.waiting} waiting` : ''}.` : ''}
+              </p>
+            </div>
+          )}
 
           {/* Proof of Work Section */}
           < div className="space-y-4" >

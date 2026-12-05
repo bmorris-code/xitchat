@@ -3,6 +3,7 @@
 
 import Ably from 'ably';
 import { setCors, rateLimit } from './_lib/guard.js';
+import { verifyNostrAuth } from './_lib/nostrAuth.js';
 
 // The only channel the app uses (services/ablyWebRTC.ts → currentRoom).
 // WebRTC signalling only; message content travels as signed/encrypted frames.
@@ -18,12 +19,20 @@ export default async function handler(req, res) {
   const apiKey = process.env.ABLY_API_KEY;
   if (!apiKey) return res.status(503).json({ error: 'Realtime service not configured' });
 
-  // Note: this proves only the format, not key ownership. A stronger version
-  // would have the client sign a server nonce with its Nostr key.
   const clientId = String(req.query?.clientId || '').toLowerCase();
   if (!CLIENT_ID_PATTERN.test(clientId)) {
     return res.status(400).json({ error: 'clientId must be a 64-char hex public key' });
   }
+
+  // Proof of key ownership: a fresh kind 27235 event signed by clientId,
+  // bound to this path and method (NIP-98). Stops anyone from taking a token
+  // in someone else's name.
+  const auth = verifyNostrAuth(req.headers?.authorization, {
+    pubkey: clientId,
+    method: 'GET',
+    pathname: '/api/ably-token'
+  });
+  if (!auth.ok) return res.status(401).json({ error: auth.error });
 
   try {
     const client = new Ably.Rest(apiKey);

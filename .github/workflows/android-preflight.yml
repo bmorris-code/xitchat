@@ -212,7 +212,7 @@ jobs:
           VITE_API_BASE_URL: ''
 
       - name: Copy Capacitor assets to Android
-        run: npx cap sync android
+        run: pnpm --package=@capacitor/cli@6.2.1 dlx cap sync android
 
       - uses: actions/setup-java@v4
         with:
@@ -232,3 +232,33 @@ jobs:
           name: xitchat-preflight-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 4. UNIT TESTS — encryption, contact policy, commands, games, geohash
+#    (node:test + --experimental-strip-types, no extra dependencies)
+# ──────────────────────────────────────────────────────────────────────────────
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run unit tests
+        run: pnpm test
+
+      # Informational only: shows existing type debt without blocking merges.
+      - name: Type check (informational)
+        continue-on-error: true
+        run: npx tsc --noEmit -p .

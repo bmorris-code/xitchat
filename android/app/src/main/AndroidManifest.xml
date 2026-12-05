@@ -26,6 +26,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Keeps the offline mesh (BLE + Wi-Fi Direct) running with the screen off.
+             Type connectedDevice: maintains connections to nearby XitChat devices. -->
+        <service
+            android:name=".MeshForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -70,9 +77,8 @@
 
     <!-- Foreground Services -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <!-- Android 14+ requires typed foreground service permissions.
-         FOREGROUND_SERVICE_LOCATION removed: no foreground service is declared and the app does not
-         track location in the background, so Play would reject the declaration. -->
+    <!-- Android 14+ typed foreground service permission for MeshForegroundService (connectedDevice).
+         No location foreground service: the app never tracks location in the background. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
