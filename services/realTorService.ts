@@ -566,8 +566,9 @@ class RealTorService {
       
     } catch (error) {
       // Reduce error verbosity for bootstrap node timeouts (expected in offline mode)
-      if (error.message && error.message.includes('bootstrap_')) {
-        console.debug(`Bootstrap node connection timeout (expected in offline mode): ${error.message}`);
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('bootstrap_')) {
+        console.debug(`Bootstrap node connection timeout (expected in offline mode): ${message}`);
       } else {
         console.error(`Failed to create circuit for ${purpose}:`, error);
       }

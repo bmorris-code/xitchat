@@ -157,13 +157,8 @@ class NostrService {
         cleanHex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16))
       );
 
-      const publicKeyBytes = secp256k1.getPublicKey(this.privateKeyBytes);
-      const finalPubKey = publicKeyBytes.length === 33
-        ? publicKeyBytes.slice(1)
-        : publicKeyBytes;
-      this.publicKey = Array.from(finalPubKey)
-        .map((b: number) => (b < 16 ? '0' : '') + b.toString(16))
-        .join('');
+      // x-only (BIP-340) public key, the same value identityService reports.
+      this.publicKey = nostrTools.getPublicKey(this.privateKeyBytes);
 
       this.pool = new nostrTools.SimplePool();
       await this.connectToRelays();

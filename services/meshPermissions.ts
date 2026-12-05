@@ -26,7 +26,7 @@ export interface PermissionRequest {
 }
 
 class MeshPermissionsService {
-  private myPermissions: UserPermissions;
+  private myPermissions!: UserPermissions; // set in initializePermissions()
   private grantedToOthers: Map<string, UserPermissions> = new Map();
   private receivedRequests: PermissionRequest[] = [];
   private sentRequests: PermissionRequest[] = [];
