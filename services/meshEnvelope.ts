@@ -154,7 +154,8 @@ export function unwrapDirectMessage(wrap: SignedEvent, secretKey: Uint8Array): U
 /** Bounded insertion-ordered set used to drop duplicates and stop relay loops. */
 export class SeenCache {
   private items = new Map<string, number>();
-  constructor(private readonly max = 4000) {}
+  private readonly max: number;
+  constructor(max = 4000) { this.max = max; }
 
   has(id: string): boolean { return this.items.has(id); }
 

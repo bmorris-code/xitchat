@@ -89,7 +89,7 @@ class IdentityService {
         const stored = localStorage.getItem(ENCRYPTED_KEY_STORAGE);
         if (stored) {
           const { iv, ct } = JSON.parse(stored);
-          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(iv) }, masterKey, fromB64(ct));
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(iv) as BufferSource }, masterKey, fromB64(ct) as BufferSource);
           const bytes = new Uint8Array(plain);
           if (bytes.length === 32) sk = bytes;
         }
@@ -113,7 +113,7 @@ class IdentityService {
     if (masterKey) {
       try {
         const iv = crypto.getRandomValues(new Uint8Array(12));
-        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, masterKey, sk));
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, masterKey, new Uint8Array(sk) as BufferSource));
         localStorage.setItem(ENCRYPTED_KEY_STORAGE, JSON.stringify({ iv: toB64(iv), ct: toB64(ct) }));
         // Only remove plaintext copies once the encrypted copy is safely written.
         localStorage.removeItem(LEGACY_NOSTR_KEY);
