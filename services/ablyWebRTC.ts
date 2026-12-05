@@ -1,6 +1,38 @@
 // XitChat Hybrid Mesh WebRTC - Production Ready
 import * as Ably from 'ably';
 import { ICE_SERVERS } from './iceConfig';
+import { finalizeEvent } from 'nostr-tools/pure';
+import { nostrService } from './nostrService';
+
+/**
+ * Fetch an Ably token, proving ownership of our Nostr key (NIP-98 style):
+ * a fresh kind 27235 event signed by the identity key, bound to the token
+ * URL and method, sent as `Authorization: Nostr <base64>`.
+ */
+async function fetchAblyToken(authUrl: string): Promise<any> {
+  // The identity loads asynchronously; give it up to ~20 s.
+  let sk = nostrService.getSecretKeyBytes();
+  let pubkey = nostrService.getPublicKey();
+  for (let i = 0; i < 40 && (!sk || !pubkey); i++) {
+    await new Promise(r => setTimeout(r, 500));
+    sk = nostrService.getSecretKeyBytes();
+    pubkey = nostrService.getPublicKey();
+  }
+  if (!sk || !pubkey) throw new Error('Identity not ready');
+  const url = new URL(authUrl, window.location.origin);
+  url.searchParams.set('clientId', pubkey);
+  const ev = finalizeEvent({
+    kind: 27235,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [['u', url.toString()], ['method', 'GET']],
+    content: ''
+  }, sk);
+  const json = JSON.stringify(ev);
+  const b64 = btoa(String.fromCharCode(...new TextEncoder().encode(json)));
+  const res = await fetch(url.toString(), { headers: { Authorization: `Nostr ${b64}` } });
+  if (!res.ok) throw new Error(`Ably token request failed (${res.status})`);
+  return res.json();
+}
 
 export interface AblyWebRTCPeer {
   id: string;
@@ -42,8 +74,11 @@ export class HybridMeshWebRTC {
 
       // ablyKey is an authUrl (token endpoint) — master key stays server-side.
       // The token endpoint scopes tokens to the signalling channel and to our pubkey.
-      const clientId = localStorage.getItem('xitchat_pubkey') || '';
-      this.ably = new Ably.Realtime({ authUrl: ablyKey, authParams: { clientId } });
+      this.ably = new Ably.Realtime({
+        authCallback: (_params: any, callback: (err: any, token: any) => void) => {
+          fetchAblyToken(ablyKey).then(t => callback(null, t), e => callback(e?.message || String(e), null));
+        }
+      });
       this.channel = this.ably.channels.get(this.currentRoom);
 
       // ── FIX #2: store handlers so disconnect() can remove them ──
