@@ -246,9 +246,9 @@ class NostrService {
 
     // ── FIX #3: store subscription reference ──
     const since = Math.floor(Date.now() / 1000) - 3600; // last hour of history
-    this.eventSubscription = this.pool!.subscribeMany(
-      activeRelays,
-      [
+    // nostr-tools 2.x: subscribeMany takes ONE filter. Several filters go
+    // through subscribeMap as {url, filter} pairs, grouped into one REQ per relay.
+    const filters = [
         // NIP-17 gift wraps carry a randomised created_at up to 2 days in the past.
         { kinds: [GIFT_WRAP_KIND], '#p': [this.publicKey!], since: since - 2 * 24 * 3600, limit: 100 },
         // Legacy NIP-04 DMs (receive-only, deprecated).
@@ -257,7 +257,9 @@ class NostrService {
         { kinds: [42], since, limit: 20 },
         // Signed public mesh events bridged through relays (ephemeral kind).
         { kinds: [MESH_PUBLIC_KIND], '#t': ['xitchat'], since: Math.floor(Date.now() / 1000) - 60 }
-      ],
+    ];
+    this.eventSubscription = this.pool!.subscribeMap(
+      activeRelays.flatMap(url => filters.map(filter => ({ url, filter }))),
       {
         onevent: (event: any) => {
           if (event.kind === GIFT_WRAP_KIND) this.handleGiftWrap(event);
@@ -474,7 +476,7 @@ class NostrService {
     // ── FIX #3: store subscription reference ──
     this.presenceSubscription = this.pool.subscribeMany(
       Array.from(this.connectedRelays),
-      [{ kinds: [this.PRESENCE_KIND], '#d': ['xitchat-presence'], limit: 10 }],
+      { kinds: [this.PRESENCE_KIND], '#d': ['xitchat-presence'], limit: 10 },
       {
         onevent: (event: any) => this.handlePresenceEvent(event),
         onclose: (reasons: any) => {
