@@ -40,8 +40,10 @@ export class HybridMeshWebRTC {
         return false;
       }
 
-      // ablyKey is an authUrl (token endpoint) — master key stays server-side
-      this.ably = new Ably.Realtime({ authUrl: ablyKey });
+      // ablyKey is an authUrl (token endpoint) — master key stays server-side.
+      // The token endpoint scopes tokens to the signalling channel and to our pubkey.
+      const clientId = localStorage.getItem('xitchat_pubkey') || '';
+      this.ably = new Ably.Realtime({ authUrl: ablyKey, authParams: { clientId } });
       this.channel = this.ably.channels.get(this.currentRoom);
 
       // ── FIX #2: store handlers so disconnect() can remove them ──

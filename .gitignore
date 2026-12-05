@@ -40,6 +40,8 @@ android/app/debug/
 *.jks
 *.p12
 android/keystore.properties
+keystore.properties
+!keystore.properties.example
 
 # iOS specific
 ios/App/Pods/
