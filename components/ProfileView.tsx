@@ -6,6 +6,7 @@ import { realPowService } from '../services/realPowService';
 import { nostrService } from '../services/nostrService';
 import { releaseInfo } from '../services/releaseInfo';
 import { trustStore, type VerifiedPeer } from '../services/trustStore';
+import { dataSaver, useDataSaver } from '../services/dataSaver';
 import { contactPolicy } from '../services/contactPolicy';
 import { downloadApk } from '../services/installFlow';
 
@@ -96,6 +97,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
   const [showNostrKeys, setShowNostrKeys] = useState(false);
   const [nostrKeys, setNostrKeys] = useState({ pub: '' });
   const [verifiedPeers, setVerifiedPeers] = useState<VerifiedPeer[]>([]);
+  const dataSaverOn = useDataSaver();
   const [blockedKeys, setBlockedKeys] = useState<string[]>(() => contactPolicy.listBlocked());
   const [showVerifiedPeers, setShowVerifiedPeers] = useState(false);
   // Load saved uplink core from localStorage
@@ -543,6 +545,23 @@ const ProfileView: React.FC<ProfileViewProps> = ({
               ))}
             </div>
           </div >
+
+          {/* Data saver */}
+          <div className="space-y-4">
+            <h4 className="text-[10px] font-bold opacity-40 uppercase tracking-[0.2em] text-current">data saver</h4>
+            <div className="flex gap-3">
+              {([false, true] as const).map(on => (
+                <button
+                  key={String(on)}
+                  onClick={() => { dataSaver.setEnabled(on); }}
+                  className={`px-6 py-2 border border-current text-[11px] font-mono tracking-widest transition-all ${dataSaverOn === on ? 'bg-white/10 text-white border-opacity-100' : 'opacity-40 border-opacity-30'}`}
+                >
+                  {on ? 'saver on' : 'saver off'}
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] opacity-40">When on, photos and videos only load when you tap them.</p>
+          </div>
 
           {/* Proof of Work Section */}
           < div className="space-y-4" >

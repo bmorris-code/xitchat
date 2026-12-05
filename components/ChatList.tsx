@@ -3,6 +3,7 @@ import { Chat } from '../types';
 import { nostrService } from '../services/nostrService';
 import { hybridMesh } from '../services/hybridMesh';
 import { defangLinks } from '../services/contactPolicy';
+import { useDataSaver } from '../services/dataSaver';
 
 interface ChatListProps {
   chats: Chat[];
@@ -16,6 +17,7 @@ const ChatList: React.FC<ChatListProps> = ({ chats, activeChatId, onChatSelect, 
   const [meshStatus, setMeshStatus] = useState({ connected: false, peerCount: 0 });
   const [typingPeers, setTypingPeers] = useState<Set<string>>(new Set());
   const [showRequests, setShowRequests] = useState(true);
+  const dataSaverOn = useDataSaver();
 
   const sanitizePreview = (text: string): string => {
     const value = (text || '').trim();
@@ -137,8 +139,13 @@ const ChatList: React.FC<ChatListProps> = ({ chats, activeChatId, onChatSelect, 
             MESH: {meshStatus.connected ? `${meshStatus.peerCount} NODES` : 'OFFLINE'}
           </span>
         </div>
-        <p className="text-[9px] text-[#006600] italic leading-tight mt-1">
+        <p className="text-[9px] text-[#006600] italic leading-tight mt-1 flex items-center gap-2">
           decentralized geohash messaging
+          {dataSaverOn && (
+            <span className="not-italic text-[8px] font-bold border border-amber-500/40 text-amber-400 px-1 tracking-widest" title="Media loads only when tapped">
+              DATA SAVER
+            </span>
+          )}
         </p>
       </div>
 
