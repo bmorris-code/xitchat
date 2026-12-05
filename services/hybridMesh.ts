@@ -13,6 +13,13 @@ import { networkStateManager } from './networkStateManager';
 import { androidPermissions } from './androidPermissions';
 import { presenceBeacon } from './presenceBeacon';
 import { localMeshRelay } from './localMeshRelay';
+import * as nostrTools from 'nostr-tools';
+import { identityService } from './identityService';
+import {
+  DEFAULT_DM_TTL, GIFT_WRAP_KIND, MESH_PUBLIC_KIND, MeshFrame, SeenCache,
+  encodeFrame, giftWrapRecipient, isPubkeyHex, parseFrame, signPublicEvent,
+  unwrapDirectMessage, verifySignedEvent, wrapDirectMessage
+} from './meshEnvelope';
 
 export type MeshConnectionType = 'bluetooth' | 'webrtc' | 'broadcast' | 'wifi' | 'nostr' | 'relay';
 
@@ -26,6 +33,8 @@ export interface HybridMeshPeer {
   signalStrength?: number;
   capabilities: string[];
   serviceId?: string; // Original ID in the specific service
+  pubkey?: string;    // Verified Nostr pubkey once the peer has signed something
+  verified?: boolean; // true when this entry is keyed by a verified pubkey
 }
 
 export interface HybridMeshMessage {
@@ -42,6 +51,12 @@ export interface HybridMeshMessage {
   senderHandle?: string;
   senderName?: string;
   encryptedData?: any;
+  direct?: boolean;   // true = arrived as a private (gift-wrapped) message
+  verified?: boolean; // sender proven by signature
+  signerPk?: string;
+  imageUrl?: string;
+  videoUrl?: string;
+  replyTo?: { senderHandle: string; text: string };
 }
 
 class HybridMeshService {
@@ -62,6 +77,16 @@ class HybridMeshService {
   private isBridgeEnabled = true;
   getDeviceCompatibility: any;
 
+  // Envelope routing state
+  private seen = new SeenCache(4000);
+  private routes = new Map<string, Map<string, { type: MeshConnectionType; serviceId: string; lastSeen: number }>>();
+  private storeForward = new Map<string, { raw: string; expires: number }>();
+  private helloTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly STORE_FORWARD_MAX = 200;
+  private readonly STORE_FORWARD_MS = 24 * 60 * 60 * 1000;
+  private readonly PUBLIC_MAX_AGE_SEC = 15 * 60;
+  private readonly PUBLIC_NOSTR_TYPES = new Set(['buzz_item']);
+
   private fallbackHandle(id?: string): string {
     const source = (id || 'peer').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
     const shortId = source.slice(0, 8) || 'peer';
@@ -80,26 +105,6 @@ class HybridMeshService {
   }
 
   /** Returns false for messages that should NOT be re-broadcast via hybridMesh's Nostr path */
-  private isNostrWorthyContent(content: string): boolean {
-    // [GEOHASH:] room messages are sent directly to Nostr by geohashChannels —
-    // don't re-broadcast here or the rate limiter and duplicate payloads break delivery
-    if (content.startsWith('[GEOHASH:')) return false;
-
-    try {
-      const parsed = JSON.parse(content);
-      const systemTypes = [
-        'mesh_data', 'sync_request', 'typing', 'health_check',
-        'marketplace_listing', 'marketplace_request', 'listing_broadcast', 'listing_update',
-        'trade_request', 'trade_response', 'payment_request', 'payment_response',
-        'presence', 'ble_device_list', 'signal', 'sdp', 'ice', 'peer_info',
-      ];
-      return !systemTypes.includes(parsed?.type);
-    } catch {
-      // Not JSON = plain DM chat text — Nostr-worthy
-      return true;
-    }
-  }
-
   private isLikelyLocalNetworkAddress(id?: string): boolean {
     if (!id) return false;
     const ipv4 = /^(\d{1,3}\.){3}\d{1,3}$/;
@@ -133,10 +138,15 @@ class HybridMeshService {
     fromId: string,
     serviceId: string | undefined,
     senderHandle?: string,
-    senderName?: string
+    senderName?: string,
+    connectionType: MeshConnectionType = 'bluetooth',
+    isHello = false
   ): void {
     if (!fromId) return;
     const current = this.peers.get(fromId);
+    if (isHello && current && serviceId && current.serviceId !== serviceId) {
+      this.peers.set(fromId, { ...current, serviceId, connectionType, isConnected: true, lastSeen: Date.now() });
+    }
     const normalizedHandle = senderHandle ? this.normalizePeerHandle(senderHandle, fromId) : undefined;
     const normalizedName = senderName ? this.normalizePeerName(senderName, fromId) : undefined;
 
@@ -155,11 +165,13 @@ class HybridMeshService {
       id: fromId,
       name: normalizedName || this.fallbackName(fromId),
       handle: normalizedHandle || this.fallbackHandle(fromId),
-      connectionType: 'bluetooth',
+      connectionType,
       isConnected: true,
       lastSeen: Date.now(),
       capabilities: ['chat'],
-      serviceId: serviceId || fromId
+      serviceId: serviceId || fromId,
+      pubkey: isPubkeyHex(fromId) ? fromId : undefined,
+      verified: isPubkeyHex(fromId)
     });
     this.notifyPeersUpdated();
   }
@@ -167,7 +179,8 @@ class HybridMeshService {
   async initialize(): Promise<MeshConnectionType[]> {
     console.log('--- HYBRID MESH INITIALIZE CALLED ---');
     try {
-      console.log('≡ƒöÑ Initializing SERVERLESS mesh messaging...');
+      // One identity for every transport; must be ready before anything is signed.
+      await identityService.init();
 
       // ANDROID SERVERLESS: Focus on direct P2P connections only
       const isNativeAndroid = (window as any).Capacitor?.isNativePlatform() && (window as any).Capacitor?.getPlatform() === 'android';
@@ -233,6 +246,9 @@ class HybridMeshService {
       }
 
       this.isInitialized = true;
+      void this.sendHello();
+      if (this.helloTimer) clearInterval(this.helloTimer);
+      this.helloTimer = setInterval(() => { void this.sendHello(); }, 30000);
       console.log('≡ƒöÑ SERVERLESS MESH INITIALIZATION COMPLETE ---', initializedTypes);
       console.log('≡ƒôí Active networks:', initializedTypes.join(', '));
       return initializedTypes;
@@ -329,6 +345,9 @@ class HybridMeshService {
         this.activeServices.nostr = true;
         nostrService.subscribe('peerUpdated', (peer: NostrPeer) => this.updateSinglePeer(peer, 'nostr'));
         nostrService.subscribe('messageReceived', (msg: any) => this.handleMessage('nostr', msg));
+        // Signed public mesh events that travelled via relays
+        nostrService.subscribe('meshEvent', (ev: any) =>
+          this.handleMessage('nostr', { from: ev?.pubkey, content: encodeFrame(ev, 0, 1) }));
         return true;
       }
       console.log('Nostr startup timed out or unavailable; continuing with local mesh transports');
@@ -355,12 +374,18 @@ class HybridMeshService {
 
   private async startWebRTC(): Promise<boolean> {
     try {
-      const apiKey = import.meta.env.VITE_ABLY_API_KEY;
-      if (!apiKey) {
-        console.debug('Γä╣∩╕Å VITE_ABLY_API_KEY not found, WebRTC layer skipped (add to .env.local to enable)');
+      // This is the URL of the token endpoint (api/ably-token), NOT an Ably API key.
+      // Never put a real Ably key in a VITE_ variable: it is bundled into the app.
+      let authUrl = import.meta.env.VITE_ABLY_AUTH_URL as string | undefined;
+      if (!authUrl && import.meta.env.VITE_ABLY_API_KEY) {
+        console.warn('VITE_ABLY_API_KEY is deprecated; rename it to VITE_ABLY_AUTH_URL (token endpoint URL).');
+        authUrl = import.meta.env.VITE_ABLY_API_KEY as string;
+      }
+      if (!authUrl) {
+        console.debug('VITE_ABLY_AUTH_URL not set, WebRTC layer skipped');
         return false;
       }
-      const success = await ablyWebRTC.initialize(apiKey);
+      const success = await ablyWebRTC.initialize(authUrl);
       if (success) {
         this.activeServices.webrtc = true;
         ablyWebRTC.subscribe('messageReceived', (msg: any) => this.handleMessage('webrtc', msg));
@@ -389,15 +414,17 @@ class HybridMeshService {
       capabilities: peer.capabilities || ['chat'],
       serviceId: peer.id
     };
+    const previous = this.peers.get(peerId);
+    if (previous?.pubkey) hybridPeer.pubkey = previous.pubkey;
+    if (type === 'nostr' && isPubkeyHex(peerId)) { hybridPeer.pubkey = peerId; hybridPeer.verified = true; }
     this.peers.set(peerId, hybridPeer);
 
-    // ── RELIABILITY FIX: Trigger identity handshake for new Bluetooth peers ──
-    if (type === 'bluetooth' && hybridPeer.isConnected && !peer.handle) {
-      workingBluetoothMesh.sendMessage(peerId, JSON.stringify({ 
-        type: 'ble_identity', 
-        pubkey: localStorage.getItem('xitchat_pubkey') || '', 
-        handle: localStorage.getItem('xitchat_handle') || '' 
-      })).catch(() => {});
+    // Newly reachable local peer: introduce ourselves with a signed hello and
+    // hand over any messages we are carrying for others (store-and-forward).
+    const isNewLink = hybridPeer.isConnected && (!previous || !previous.isConnected);
+    if (isNewLink && type !== 'nostr' && hybridPeer.serviceId) {
+      void this.sendHello({ type, serviceId: hybridPeer.serviceId });
+      this.flushStoreForwardTo(type, hybridPeer.serviceId);
     }
 
     // CRITICAL: Add discovered peer to presence beacon for radar visibility
@@ -459,7 +486,10 @@ class HybridMeshService {
     content: string,
     from: string,
     connectionType: MeshConnectionType,
-    metadata?: { messageId?: string; timestamp?: number; senderHandle?: string; senderName?: string, encryptedData?: any }
+    metadata?: {
+      messageId?: string; timestamp?: number; senderHandle?: string; senderName?: string; encryptedData?: any;
+      direct?: boolean; verified?: boolean; imageUrl?: string; videoUrl?: string; replyTo?: any;
+    }
   ) {
     const hybridMessage: HybridMeshMessage = {
       id: metadata?.messageId || Math.random().toString(36).substr(2, 9),
@@ -472,12 +502,18 @@ class HybridMeshService {
       encryptedData: metadata?.encryptedData,
       isBridged: false,
       senderHandle: metadata?.senderHandle,
-      senderName: metadata?.senderName
+      senderName: metadata?.senderName,
+      direct: !!metadata?.direct,
+      verified: !!metadata?.verified,
+      signerPk: from,
+      imageUrl: metadata?.imageUrl,
+      videoUrl: metadata?.videoUrl,
+      replyTo: metadata?.replyTo
     };
 
     // Update peer identity from message metadata (for both plain DMs and mesh_data messages)
     if (from && (metadata?.senderHandle || metadata?.senderName)) {
-      this.updatePeerIdentityFromMessage(from, from, metadata.senderHandle, metadata.senderName);
+      this.updatePeerIdentityFromMessage(from, undefined, metadata.senderHandle, metadata.senderName, connectionType);
     }
 
     // Emit message for chat system to handle
@@ -493,12 +529,7 @@ class HybridMeshService {
       }
     } catch {}
 
-    // CRITICAL: Handle bridging to relay this message to other network layers
-    if (this.isBridgeEnabled) {
-      this.handleBridging(hybridMessage);
-    }
-
-    console.log(`≡ƒÆ¼ Chat message received from ${from} via ${connectionType}: ${content.substring(0, 50)}...`);
+    console.debug(`[mesh] message from ${from.slice(0, 8)} via ${connectionType}`);
   }
 
   private tryParseJsonWithRecovery(raw: string): any | null {
@@ -553,9 +584,319 @@ class HybridMeshService {
     return false;
   }
 
+  // ── Envelope routing ─────────────────────────────────────────────────────
+
+  /** Entry point for every transport. Only signed frames are trusted. */
   private handleMessage(connectionType: MeshConnectionType, message: any) {
-    let content = message.content;
-    let metadata: any = {};
+    const raw = message?.content;
+    const transportId = String(message?.from || '');
+
+    const frame = parseFrame(raw);
+    if (frame) {
+      this.handleFrame(connectionType, transportId, frame);
+      return;
+    }
+
+    if (connectionType === 'nostr') {
+      // nostrService delivers DMs already opened and authenticated
+      // (NIP-17 seal signature / relay-verified NIP-04). Public kind:1 notes
+      // are handled by their own feature services (rooms, broadcast), not here.
+      if (message?.type !== 'direct' || !isPubkeyHex(message?.from)) return;
+      if (message.id && !this.seen.add(String(message.id))) return;
+      this.processPayload('nostr', message.from, message.from, String(raw ?? ''), { direct: true, eventId: message.id });
+      return;
+    }
+
+    // Unsigned payloads from local transports are no longer accepted: they
+    // could claim any identity. Older app versions must update.
+    if (typeof raw === 'string' && raw && !this.isTransportControlPayload(raw)) {
+      console.debug(`[mesh] dropped unsigned payload via ${connectionType}`);
+    }
+  }
+
+  private handleFrame(connectionType: MeshConnectionType, transportId: string, frame: MeshFrame) {
+    const ev = frame.ev;
+    if (!this.seen.add(ev.id)) return;          // duplicate or loop
+    if (!verifySignedEvent(ev)) return;         // never process or relay forged events
+
+    const me = identityService.getPublicKeySync();
+    if (!me) return;
+
+    if (ev.kind === GIFT_WRAP_KIND) {
+      const recipient = giftWrapRecipient(ev);
+      if (recipient === me) {
+        let sk: Uint8Array;
+        try { sk = identityService.getSecretKey(); } catch { return; }
+        const dm = unwrapDirectMessage(ev, sk);
+        if (!dm) return;
+        if (!this.seen.add(dm.id)) return;      // same DM already arrived on another transport
+        if (frame.hops === 0 && connectionType !== 'nostr') this.learnRoute(dm.sender, connectionType, transportId);
+        this.processPayload(connectionType, dm.sender, transportId, dm.content, { direct: true, eventId: dm.id });
+        return;
+      }
+      // Addressed to someone else: carry it onward (opaque to us).
+      this.relayFrame(frame, connectionType, transportId);
+      return;
+    }
+
+    if (ev.kind === MESH_PUBLIC_KIND) {
+      if (ev.pubkey === me) return;
+      const ageSec = Math.floor(Date.now() / 1000) - ev.created_at;
+      if (ageSec > this.PUBLIC_MAX_AGE_SEC || ageSec < -300) return; // stale or replayed
+      if (frame.hops === 0 && connectionType !== 'nostr') this.learnRoute(ev.pubkey, connectionType, transportId);
+      this.processPayload(connectionType, ev.pubkey, transportId, ev.content, { direct: false, eventId: ev.id });
+      this.relayFrame(frame, connectionType, transportId);
+    }
+  }
+
+  /** Store-and-forward relay with TTL; the original signature travels unchanged. */
+  private relayFrame(frame: MeshFrame, inType: MeshConnectionType, inTransportId: string) {
+    if (!this.isBridgeEnabled || frame.ttl <= 0) return;
+    const out = encodeFrame(frame.ev, frame.ttl - 1, frame.hops + 1);
+
+    if (frame.ev.kind === GIFT_WRAP_KIND) this.rememberForForward(frame.ev.id, out);
+
+    void this.floodLocal(out, inType === 'nostr' ? undefined : inTransportId).then(sent => {
+      if (sent) this.bridgeStats.bridgedOut++;
+    });
+
+    // Gateway: a node with internet uplinks mesh traffic it carries. Gift wraps
+    // are private by construction; public events only if allowlisted.
+    if (inType !== 'nostr' && this.activeServices.nostr) {
+      if (frame.ev.kind === GIFT_WRAP_KIND || this.isPublicBridgeType(this.innerTypeOf(frame.ev.content))) {
+        void nostrService.publishSignedEvent(frame.ev).then(ok => { if (ok) this.bridgeStats.bridgedIn++; });
+      }
+    }
+  }
+
+  private rememberForForward(id: string, raw: string) {
+    this.storeForward.set(id, { raw, expires: Date.now() + this.STORE_FORWARD_MS });
+    if (this.storeForward.size > this.STORE_FORWARD_MAX) {
+      const oldest = this.storeForward.keys().next().value;
+      if (oldest !== undefined) this.storeForward.delete(oldest);
+    }
+  }
+
+  /** Hand carried messages to a peer we just met (store-and-forward). */
+  private flushStoreForwardTo(type: MeshConnectionType, serviceId: string) {
+    const now = Date.now();
+    for (const [id, item] of this.storeForward) {
+      if (item.expires < now) { this.storeForward.delete(id); continue; }
+      void this.sendRawVia(type, serviceId, item.raw);
+    }
+  }
+
+  private learnRoute(pubkey: string, type: MeshConnectionType, serviceId: string) {
+    if (!isPubkeyHex(pubkey) || !serviceId) return;
+    let routes = this.routes.get(pubkey);
+    if (!routes) { routes = new Map(); this.routes.set(pubkey, routes); }
+    routes.set(`${type}:${serviceId}`, { type, serviceId, lastSeen: Date.now() });
+    const transportPeer = this.peers.get(serviceId);
+    if (transportPeer && transportPeer.id !== pubkey) {
+      this.peers.set(serviceId, { ...transportPeer, pubkey });
+    }
+  }
+
+  private getRoutes(pubkey: string): Array<{ type: MeshConnectionType; serviceId: string }> {
+    const routes = this.routes.get(pubkey);
+    if (!routes) return [];
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    return Array.from(routes.values())
+      .filter(r => r.lastSeen > cutoff)
+      .sort((a, b) => b.lastSeen - a.lastSeen);
+  }
+
+  /** Map any id the UI holds (pubkey, npub, nostr-/node- prefixed, transport id) to a pubkey. */
+  resolvePubkey(targetId?: string): string | null {
+    if (!targetId) return null;
+    const stripped = targetId.replace(/^(nostr-|node-)/, '');
+    if (isPubkeyHex(stripped.toLowerCase())) return stripped.toLowerCase();
+    if (stripped.startsWith('npub')) {
+      try {
+        const decoded = nostrTools.nip19.decode(stripped as any);
+        if ((decoded.type as unknown as string) === 'npub' && isPubkeyHex(decoded.data as any)) return decoded.data as unknown as string;
+      } catch { /* not an npub */ }
+    }
+    const peer = this.peers.get(targetId) || Array.from(this.peers.values()).find(p => p.serviceId === targetId);
+    return peer?.pubkey || null;
+  }
+
+  private async sendRawVia(type: MeshConnectionType, serviceId: string, raw: string): Promise<boolean> {
+    try {
+      switch (type) {
+        case 'bluetooth': return this.activeServices.bluetooth ? await workingBluetoothMesh.sendMessage(serviceId, raw) : false;
+        case 'wifi': return this.activeServices.wifi ? await wifiP2P.sendMessage(serviceId, raw) : false;
+        case 'broadcast': return this.activeServices.broadcast ? await broadcastMesh.sendMessage(serviceId, raw) : false;
+        case 'relay': return this.activeServices.local ? await localMeshRelay.sendMessage(raw) : false;
+        case 'webrtc': return this.activeServices.webrtc ? await ablyWebRTC.sendMessage(raw, serviceId) : false;
+        default: return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  /** Send a frame on every local transport (not Nostr). */
+  private async floodLocal(raw: string, excludeServiceId?: string): Promise<boolean> {
+    const attempts: Promise<boolean>[] = [];
+    if (this.activeServices.broadcast) attempts.push(broadcastMesh.broadcastMessage(raw).then(() => true, () => false));
+    if (this.activeServices.local) attempts.push(localMeshRelay.sendMessage(raw).catch(() => false));
+    for (const p of this.peers.values()) {
+      if (!p.isConnected || !p.serviceId || p.serviceId === excludeServiceId) continue;
+      if (p.connectionType === 'wifi' && this.activeServices.wifi) attempts.push(wifiP2P.sendMessage(p.serviceId, raw).catch(() => false));
+      if (p.connectionType === 'bluetooth' && this.activeServices.bluetooth) attempts.push(workingBluetoothMesh.sendMessage(p.serviceId, raw).catch(() => false));
+    }
+    if (this.activeServices.webrtc) attempts.push(ablyWebRTC.sendMessage(raw).catch(() => false));
+    const results = await Promise.all(attempts);
+    return results.some(Boolean);
+  }
+
+  private innerTypeOf(content: string): string | null {
+    try {
+      const outer = JSON.parse(content);
+      if (typeof outer?.type === 'string') return outer.type;
+      if (typeof outer?.content === 'string' && outer.content.startsWith('{')) {
+        const inner = JSON.parse(outer.content);
+        return typeof inner?.type === 'string' ? inner.type : null;
+      }
+    } catch { /* plain text */ }
+    return null;
+  }
+
+  /** Only these public types may ever leave the local mesh for Nostr relays. */
+  private isPublicBridgeType(type: string | null): boolean {
+    return !!type && this.PUBLIC_NOSTR_TYPES.has(type);
+  }
+
+  private ttlForPublic(type: string | null, content: string): number {
+    if (content.startsWith('[GEOHASH:')) return 3;
+    if (!type) return 1;
+    if (['hello', 'typing', 'location_update', 'game_move', 'game_invite', 'presence'].includes(type)) return 0;
+    if (['buzz_item', 'mesh_data', 'marketplace_listing', 'marketplace_listing_updated', 'marketplace_listing_removed'].includes(type)) return 3;
+    return 1;
+  }
+
+  private safeMediaUrl(url: unknown): string | undefined {
+    if (typeof url !== 'string' || url.length > 60000) return undefined;
+    if (/^data:image\/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(url)) return url;
+    if (/^data:video\/(mp4|webm);base64,[A-Za-z0-9+/=]+$/.test(url)) return url;
+    if (/^https:\/\/[^\s"'<>]+$/.test(url)) return url;
+    return undefined;
+  }
+
+  /** Signed "hello" so neighbours can bind our pubkey to the link they heard it on. */
+  private async sendHello(target?: { type: MeshConnectionType; serviceId: string }) {
+    try {
+      await identityService.init();
+      const handle = localStorage.getItem('xitchat_handle') || 'anon';
+      const name = localStorage.getItem('xitchat_name') || handle;
+      const payload = JSON.stringify({
+        content: JSON.stringify({ type: 'hello', handle: handle.startsWith('@') ? handle : `@${handle}`, name }),
+        timestamp: Date.now(),
+        messageId: `hello-${Date.now()}`
+      });
+      const ev = signPublicEvent(identityService.getSecretKey(), payload);
+      this.seen.add(ev.id);
+      const raw = encodeFrame(ev, 0, 0);
+      if (target) await this.sendRawVia(target.type, target.serviceId, raw);
+      else await this.floodLocal(raw);
+    } catch (e) {
+      console.debug('[mesh] hello failed', e);
+    }
+  }
+
+  /**
+   * Send a payload.
+   *  - With targetId: a NIP-17 gift wrap only the recipient can open, delivered
+   *    on known routes, flooded through the mesh if no route is known, and
+   *    published to Nostr relays when online. Never sent in the clear.
+   *  - Without targetId: a signed PUBLIC mesh event (rooms, buzz, games…).
+   *    Reaches Nostr only for allowlisted public types.
+   */
+  async sendMessage(
+    content: string,
+    targetId?: string,
+    _legacyEncryptedData?: any,
+    messageId?: string,
+    media?: { imageUrl?: string; videoUrl?: string; replyTo?: { senderHandle?: string; text?: string } }
+  ): Promise<boolean> {
+    await identityService.init();
+    const sk = identityService.getSecretKey();
+
+    const myHandle = localStorage.getItem('xitchat_handle') || 'anon';
+    const myName = localStorage.getItem('xitchat_name') || myHandle || 'Anonymous';
+    const inner: Record<string, any> = {
+      content,
+      timestamp: Date.now(),
+      messageId: messageId || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+      senderHandle: myHandle.startsWith('@') ? myHandle : `@${myHandle}`,
+      senderName: myName
+    };
+    const imageUrl = this.safeMediaUrl(media?.imageUrl);
+    const videoUrl = this.safeMediaUrl(media?.videoUrl);
+    if (imageUrl) inner.imageUrl = imageUrl;
+    if (videoUrl) inner.videoUrl = videoUrl;
+    if (media?.replyTo) inner.replyTo = media.replyTo;
+    const payload = JSON.stringify(inner);
+
+    if (targetId) {
+      const recipient = this.resolvePubkey(targetId);
+      if (!recipient) {
+        console.warn('[mesh] private send refused: peer has no verified identity yet');
+        this.notifyListeners('sendFailed', { messageId: inner.messageId, to: targetId, reason: 'unverified_peer' });
+        return false;
+      }
+
+      const wrap = wrapDirectMessage(sk, recipient, payload);
+      this.seen.add(wrap.id);
+      const raw = encodeFrame(wrap, DEFAULT_DM_TTL, 0);
+
+      let delivered = false;
+      let via: MeshConnectionType | null = null;
+      for (const route of this.getRoutes(recipient)) {
+        if (await this.sendRawVia(route.type, route.serviceId, raw)) { delivered = true; via = via || route.type; }
+      }
+      if (!delivered) {
+        // No direct link: let the mesh carry it, and keep a copy to hand to peers we meet later.
+        if (await this.floodLocal(raw)) { delivered = true; via = 'relay'; }
+        this.rememberForForward(wrap.id, encodeFrame(wrap, DEFAULT_DM_TTL - 1, 1));
+      }
+      if (this.activeServices.nostr) {
+        const ok = await nostrService.publishSignedEvent(wrap);
+        if (ok) { delivered = true; via = via || 'nostr'; }
+      }
+
+      if (delivered) this.notifyListeners('messageSent', { messageId: inner.messageId, to: recipient, connectionType: via });
+      return delivered;
+    }
+
+    const ev = signPublicEvent(sk, payload);
+    this.seen.add(ev.id);
+    const type = this.innerTypeOf(payload);
+    const raw = encodeFrame(ev, this.ttlForPublic(type, content), 0);
+    const sentLocal = await this.floodLocal(raw);
+    let sentNostr = false;
+    if (this.activeServices.nostr && this.isPublicBridgeType(type)) {
+      sentNostr = await nostrService.publishSignedEvent(ev);
+    }
+    return sentLocal || sentNostr;
+  }
+
+  /**
+   * Interprets an AUTHENTICATED payload. `senderPubkey` always comes from a
+   * verified signature (public mesh event, NIP-17 seal, or a relay-verified
+   * Nostr DM) — never from fields inside the payload.
+   */
+  private processPayload(
+    connectionType: MeshConnectionType,
+    senderPubkey: string,
+    transportId: string,
+    rawContent: string,
+    ctx: { direct: boolean; eventId?: string }
+  ) {
+    let content: any = rawContent;
+    let metadata: any = { direct: ctx.direct, verified: true };
+    const message = { from: senderPubkey, connectionType, direct: ctx.direct };
 
     try {
       if (typeof content !== 'string') {
@@ -572,6 +913,13 @@ class HybridMeshService {
         if (parsed && parsed.content !== undefined && parsed.timestamp !== undefined) {
           content = parsed.content;
           metadata = {
+            direct: ctx.direct,
+            verified: true,
+            imageUrl: this.safeMediaUrl(parsed.imageUrl),
+            videoUrl: this.safeMediaUrl(parsed.videoUrl),
+            replyTo: parsed.replyTo && typeof parsed.replyTo === 'object'
+              ? { senderHandle: String(parsed.replyTo.senderHandle || ''), text: String(parsed.replyTo.text || '').slice(0, 500) }
+              : undefined,
             tor: parsed.tor,
             pow: parsed.pow,
             timestamp: parsed.timestamp,
@@ -584,7 +932,7 @@ class HybridMeshService {
           const recovered = this.extractWrappedContentFallback(content);
           if (recovered) {
             content = recovered.content;
-            metadata = recovered.metadata;
+            metadata = { ...recovered.metadata, direct: ctx.direct, verified: true };
           }
         }
 
@@ -603,7 +951,7 @@ class HybridMeshService {
 
             if (meshType === 'chat_message') {
               if (senderHandle || senderName) {
-                this.updatePeerIdentityFromMessage(message.from, message.from, senderHandle, senderName);
+                this.updatePeerIdentityFromMessage(senderPubkey, transportId, senderHandle, senderName, connectionType);
               }
 
               const chatText =
@@ -612,7 +960,9 @@ class HybridMeshService {
                 '';
 
               if (chatText) {
-                this.handleChatMessage(chatText, message.from, connectionType, {
+                this.handleChatMessage(chatText, senderPubkey, connectionType, {
+                  direct: ctx.direct,
+                  verified: true,
                   messageId: chatMessage?.id || payload?.id || metadata?.messageId,
                   timestamp: chatMessage?.timestamp || payload?.timestamp || metadata?.timestamp || Date.now(),
                   senderHandle,
@@ -627,10 +977,11 @@ class HybridMeshService {
             return;
           }
 
-          if (inner.type === 'public_key') {
-            window.dispatchEvent(new CustomEvent('meshPublicKey', {
-              detail: { ...inner.payload, fromNode: message.from }
-            }));
+          if (inner.type === 'hello') {
+            // Signed identity announcement: binds this pubkey to the transport it arrived on.
+            const handle = typeof inner.handle === 'string' ? inner.handle.slice(0, 40) : undefined;
+            const name = typeof inner.name === 'string' ? inner.name.slice(0, 60) : undefined;
+            this.updatePeerIdentityFromMessage(senderPubkey, transportId, handle, name, connectionType, true);
             return;
           }
 
@@ -646,7 +997,7 @@ class HybridMeshService {
             return;
           }
           if (inner.type === 'ai_request') {
-            window.dispatchEvent(new CustomEvent('meshAIRequest', { detail: { ...inner.data, fromNode: message.from } }));
+            window.dispatchEvent(new CustomEvent('meshAIRequest', { detail: { ...inner.data, fromNode: senderPubkey } }));
             return;
           }
           if (inner.type === 'ai_response') {
@@ -654,7 +1005,7 @@ class HybridMeshService {
             return;
           }
           if (inner.type === 'payment_request') {
-            window.dispatchEvent(new CustomEvent('meshPaymentRequest', { detail: { ...inner.data, fromNode: message.from } }));
+            window.dispatchEvent(new CustomEvent('meshPaymentRequest', { detail: { ...inner.data, fromNode: senderPubkey } }));
             return;
           }
           if (inner.type === 'payment_response') {
@@ -678,7 +1029,7 @@ class HybridMeshService {
             return;
           }
           if (inner.type === 'trade_request') {
-            window.dispatchEvent(new CustomEvent('meshTradeRequest', { detail: { ...inner.data, fromNode: message.from } }));
+            window.dispatchEvent(new CustomEvent('meshTradeRequest', { detail: { ...inner.data, fromNode: senderPubkey } }));
             return;
           }
           if (inner.type === 'trade_response') {
@@ -700,11 +1051,11 @@ class HybridMeshService {
               undefined;
 
             if (senderHandle || senderName) {
-              this.updatePeerIdentityFromMessage(message.from, message.from, senderHandle, senderName);
+              this.updatePeerIdentityFromMessage(senderPubkey, transportId, senderHandle, senderName, connectionType);
             }
 
             if (!text) return;
-            this.handleChatMessage(text, message.from, connectionType, {
+            this.handleChatMessage(text, senderPubkey, connectionType, {
               ...metadata,
               senderHandle,
               senderName
@@ -714,7 +1065,7 @@ class HybridMeshService {
           if (inner.type === 'ack' && inner.messageId) {
             this.notifyListeners('ackReceived', {
               messageId: inner.messageId,
-              from: message.from,
+              from: senderPubkey,
               timestamp: inner.timestamp || Date.now(),
               connectionType
             });
@@ -728,303 +1079,18 @@ class HybridMeshService {
       }
 
       // Handle regular chat messages
-      this.handleChatMessage(content, message.from, connectionType, metadata);
+      this.handleChatMessage(content, senderPubkey, connectionType, metadata);
 
     } catch (error) {
       console.error('Failed to parse hybrid mesh message:', error, content);
     }
   }
 
-  private handleBridging(message: HybridMeshMessage) {
-    const activeCount = Object.values(this.activeServices).filter(v => v).length;
-    if (activeCount < 2 || message.isBridged) return;
-
-    const isLocalSource = message.connectionType === 'bluetooth' || message.connectionType === 'wifi';
-
-    // Only bridge actual chat/SOS content to Nostr — skip internal protocol messages
-    // Skip [GEOHASH:] content — geohashChannels sends room messages to Nostr directly.
-    const bridgeContent = typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
-    if (isLocalSource && this.activeServices.nostr && this.isNostrWorthyContent(bridgeContent) && !bridgeContent.startsWith('[GEOHASH:')) {
-      console.log(`≡ƒôí Bridging message from ${message.from} to Nostr layer`);
-      this.bridgeStats.bridgedOut++;
-      void nostrService.broadcastMessage(JSON.stringify({ ...message, isBridged: true })).catch((error) => {
-        console.debug('Bridge to Nostr skipped:', error);
-      });
-    }
-
-    if (message.connectionType === 'nostr' && (this.activeServices.bluetooth || this.activeServices.wifi)) {
-      console.log(`≡ƒôí Bridging message from Nostr to local mesh`);
-      this.bridgeStats.bridgedIn++;
-      const bridged = JSON.stringify({ ...message, isBridged: true });
-      if (this.activeServices.bluetooth) {
-        Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'bluetooth')
-          .forEach(p => workingBluetoothMesh.sendMessage(p.serviceId!, bridged).catch(() => { }));
-      }
-      if (this.activeServices.wifi) {
-        Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'wifi' && !!p.serviceId)
-          .forEach(p => wifiP2P.sendMessage(p.serviceId!, bridged).catch(() => { }));
-      }
-    }
-
-    // Bridge Local Sources (BT/WiFi) to Local Relay
-    if (isLocalSource && this.activeServices.local) {
-      void localMeshRelay.sendMessage(JSON.stringify({ ...message, isBridged: true }));
-    }
-
-    // Bridge Nostr to Local Relay
-    if (message.connectionType === 'nostr' && this.activeServices.local) {
-      void localMeshRelay.sendMessage(JSON.stringify({ ...message, isBridged: true }));
-    }
-
-    // Bridge Relay to Local Mesh (BT/WiFi)
-    if (message.connectionType === 'relay' && (this.activeServices.bluetooth || this.activeServices.wifi)) {
-      const bridged = JSON.stringify({ ...message, isBridged: true });
-      if (this.activeServices.bluetooth) {
-        Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'bluetooth')
-          .forEach(p => workingBluetoothMesh.sendMessage(p.serviceId!, bridged).catch(() => { }));
-      }
-      if (this.activeServices.wifi) {
-        Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'wifi' && !!p.serviceId)
-          .forEach(p => wifiP2P.sendMessage(p.serviceId!, bridged).catch(() => { }));
-      }
-    }
+  getPeers(): HybridMeshPeer[] {
+    // Hide raw transport entries (MAC/IP ids) once they've been bound to a verified pubkey entry.
+    return Array.from(this.peers.values()).filter(p =>
+      p.verified || !p.pubkey || !this.peers.has(p.pubkey));
   }
-
-  async sendMessage(content: string, targetId?: string, encryptedData?: any, messageId?: string): Promise<void> {
-    try {
-      const torEnabled = realTorService.getStatus().connected;
-      const powSolution = undefined;
-
-      // Include sender identity so receivers can match the message to the correct chat
-      const myHandle = localStorage.getItem('xitchat_handle') || 'anon';
-      const myName = localStorage.getItem('xitchat_name') || myHandle || 'Anonymous';
-
-      const payload = JSON.stringify({
-        content,
-        encryptedData,
-        tor: torEnabled,
-        pow: powSolution,
-        timestamp: Date.now(),
-        messageId: messageId || Math.random().toString(36).substr(2, 9),
-        senderHandle: myHandle.startsWith('@') ? myHandle : `@${myHandle}`,
-        senderName: myName
-      });
-
-      console.log('≡ƒô¿ Sending message:', { targetId, content: content.substring(0, 50), networks: this.getActiveServices() });
-
-      if (targetId) {
-        const peer = this.peers.get(targetId);
-        if (peer) {
-          console.log(`≡ƒÄ» Targeted message to ${targetId} via ${peer.connectionType}`);
-
-          // Try primary network first
-          let success = false;
-          switch (peer.connectionType) {
-            case 'bluetooth':
-              success = peer.serviceId
-                ? await workingBluetoothMesh.sendMessage(peer.serviceId, payload).catch(() => false)
-                : false;
-              if (success) console.log(`Γ£à Message sent via Bluetooth to ${peer.handle}`);
-              break;
-            case 'wifi':
-              success = peer.serviceId
-                ? await wifiP2P.sendMessage(peer.serviceId, payload).catch(() => false)
-                : false;
-              if (success) console.log(`Γ£à Message sent via WiFi P2P to ${peer.handle}`);
-              break;
-            case 'nostr':
-              {
-                const nostrTarget = peer.serviceId || peer.id;
-                success = this.isLikelyNostrId(nostrTarget)
-                  ? await nostrService.sendDirectMessage(nostrTarget, payload).catch(() => false)
-                  : false;
-                if (!success && nostrTarget) {
-                  console.debug(`Skipping invalid nostr target for ${peer.handle}`);
-                }
-              }
-              if (success) console.log(`Γ£à Message sent via Nostr to ${peer.handle}`);
-              break;
-            case 'broadcast':
-              success = peer.serviceId
-                ? await broadcastMesh.sendMessage(peer.serviceId, payload).catch(() => false)
-                : false;
-              if (success) console.log(`Γ£à Message sent via Broadcast to ${peer.handle}`);
-              break;
-            case 'webrtc':
-              if (this.activeServices.webrtc) {
-                try {
-                  await ablyWebRTC.sendMessage(payload);
-                  success = true;
-                  console.log(`Message sent via WebRTC to ${peer.handle}`);
-                } catch (e) {
-                  success = false;
-                }
-              } else {
-                success = false;
-              }
-              break;
-            case 'relay':
-              success = await localMeshRelay.sendMessage(payload);
-              if (success) console.log(`✅ Message sent via Local Relay to ${peer.handle}`);
-              break;
-          }
-
-          // Mirroring to Relay: Always ALSO send via Relay for non-relay peers if active.
-          // This ensures browser peers on the same network receive messages sent via BLE/WiFi/Nostr.
-          if (peer.connectionType !== 'relay' && this.activeServices.local) {
-            localMeshRelay.sendMessage(payload).catch(() => {});
-          }
-
-          // Always ALSO send via Nostr for non-Nostr peers so browser clients receive it
-          // (browsers can only receive via Nostr — BLE/WiFi are Android-only)
-          // Skip [GEOHASH:] content — geohashChannels already sends room messages to Nostr directly.
-          if (peer.connectionType !== 'nostr' && this.activeServices.nostr && this.isNostrWorthyContent(content) && !content.startsWith('[GEOHASH:')) {
-            nostrService.broadcastMessage(payload).catch(() => {});
-          }
-
-          // If primary network fails, try fallback networks
-          if (!success) {
-            console.log(`ΓÜá∩╕Å Primary network ${peer.connectionType} failed for ${peer.handle}, trying fallback networks...`);
-
-            if (this.activeServices.wifi && peer.connectionType !== 'wifi') {
-              const wifiTargets = new Set<string>();
-              if (peer.serviceId) wifiTargets.add(peer.serviceId);
-              if (targetId && this.isLikelyLocalNetworkAddress(targetId)) wifiTargets.add(targetId);
-              this.getConnectedWifiServiceIds().forEach(id => wifiTargets.add(id));
-
-              for (const wifiTarget of wifiTargets) {
-                const wifiSuccess = await wifiP2P.sendMessage(wifiTarget, payload).catch(() => false);
-                if (wifiSuccess) {
-                  success = true;
-                  console.log(`Message sent via WiFi fallback to ${peer.handle} (${wifiTarget})`);
-                  break;
-                }
-              }
-            }
-
-            // Try Nostr as universal fallback
-            if (!success && this.activeServices.nostr && peer.connectionType !== 'nostr' && this.isLikelyNostrId(peer.serviceId || peer.id || targetId)) {
-              console.log('≡ƒöä Trying Nostr fallback...');
-              const nostrTarget = peer.serviceId || peer.id || targetId!;
-              const nostrSuccess = await nostrService.sendDirectMessage(nostrTarget, payload).catch(() => false);
-              if (nostrSuccess) {
-                success = true;
-                console.log(`Γ£à Message sent via Nostr fallback to ${peer.handle}`);
-              }
-            }
-
-            // Try Broadcast as another fallback
-            if (!success && this.activeServices.broadcast && peer.connectionType !== 'broadcast' && !!peer.serviceId) {
-              console.log('≡ƒöä Trying Broadcast fallback...');
-              const broadcastSuccess = await broadcastMesh.sendMessage(peer.serviceId!, payload).catch(() => false);
-              if (broadcastSuccess) {
-                success = true;
-                console.log(`Γ£à Message sent via Broadcast fallback to ${peer.handle}`);
-              }
-            }
-
-            if (!success) {
-              console.warn(`Targeted send failed for ${peer.handle}; using best-effort broadcast fallback`);
-              const finalFallbackPromises: Promise<any>[] = [];
-
-              if (this.activeServices.wifi) {
-                const wifiPeers = Array.from(this.peers.values())
-                  .filter(p => p.connectionType === 'wifi' && p.isConnected && !!p.serviceId);
-                wifiPeers.forEach(p => finalFallbackPromises.push(wifiP2P.sendMessage(p.serviceId!, payload).catch(() => false)));
-              }
-              if (this.activeServices.bluetooth) {
-                const btPeers = Array.from(this.peers.values())
-                  .filter(p => p.connectionType === 'bluetooth' && p.isConnected && !!p.serviceId);
-                btPeers.forEach(p => finalFallbackPromises.push(workingBluetoothMesh.sendMessage(p.serviceId!, payload).catch(() => false)));
-              }
-              if (this.activeServices.local) {
-                finalFallbackPromises.push(localMeshRelay.sendMessage(payload).catch(() => false));
-              }
-              if (this.activeServices.nostr && this.isNostrWorthyContent(content) && !content.startsWith('[GEOHASH:')) {
-                finalFallbackPromises.push(nostrService.broadcastMessage(payload).catch(() => false));
-              }
-
-              if (finalFallbackPromises.length) {
-                await Promise.allSettled(finalFallbackPromises);
-              }
-            }
-          }
-          return;
-        } else {
-          if (this.activeServices.wifi && this.isLikelyLocalNetworkAddress(targetId)) {
-            const wifiDirectSuccess = await wifiP2P.sendMessage(targetId, payload).catch(() => false);
-            if (wifiDirectSuccess) {
-              console.log(`Γ£à Direct WiFi send succeeded for ${targetId}`);
-              return;
-            }
-          }
-
-          // Fallback: If peer not found in mesh map, but looks like a valid ID and Nostr is active, try Nostr
-          if (this.activeServices.nostr && this.isLikelyNostrId(targetId)) {
-            console.log(`ΓÜá∩╕Å Peer ${targetId} not found in mesh map, falling back to direct Nostr send`);
-            nostrService.sendDirectMessage(targetId, payload).catch(e => console.error('Fallback Nostr send failed:', e));
-            return;
-          }
-          console.warn(`ΓÜá∩╕Å Peer ${targetId} not found in hybrid mesh and no fallback available`);
-        }
-      }
-
-      // Broadcast to all active services with enhanced reliability
-      const broadcastPromises = [];
-
-      if (this.activeServices.broadcast) {
-        broadcastPromises.push(broadcastMesh.broadcastMessage(payload).catch(e => console.log('Broadcast failed:', e)));
-      }
-      if (this.activeServices.local) {
-        broadcastPromises.push(localMeshRelay.sendMessage(payload).catch(e => console.log('Local relay broadcast failed:', e)));
-      }
-      if (this.activeServices.wifi) {
-        const wifiPeers = Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'wifi' && p.isConnected && !!p.serviceId);
-        wifiPeers.forEach(p => {
-          broadcastPromises.push(wifiP2P.sendMessage(p.serviceId!, payload).catch(e => console.log('WiFi P2P failed:', e)));
-        });
-      }
-      // Only send actual chat/SOS messages to Nostr — not internal mesh protocol messages.
-      // IMPORTANT: Skip [GEOHASH:] content here — geohashChannels.broadcastMessage() already
-      // sends room messages directly to Nostr with the raw tagged string. Re-sending here
-      // would double-wrap the content in JSON, making the [GEOHASH: prefix undetectable
-      // on the receiving side and causing message delivery failures.
-      if (this.activeServices.nostr && this.isNostrWorthyContent(content) && !content.startsWith('[GEOHASH:')) {
-        broadcastPromises.push(nostrService.broadcastMessage(payload).catch(e => console.log('Nostr broadcast failed:', e)));
-      }
-      if (this.activeServices.bluetooth) {
-        const bluetoothPeers = Array.from(this.peers.values())
-          .filter(p => p.connectionType === 'bluetooth' && p.isConnected && !!p.serviceId);
-        bluetoothPeers.forEach(p => {
-          broadcastPromises.push(workingBluetoothMesh.sendMessage(p.serviceId!, payload).catch(e => console.log('Bluetooth failed:', e)));
-        });
-      }
-      if (this.activeServices.webrtc) {
-        try {
-          await ablyWebRTC.sendMessage(payload);
-          broadcastPromises.push(Promise.resolve());
-        } catch (e) {
-          broadcastPromises.push(Promise.reject(e));
-          console.log('WebRTC failed:', e);
-        }
-      }
-
-      // Wait for all broadcasts with timeout
-      await Promise.allSettled(broadcastPromises);
-      console.log('≡ƒôí Message broadcasted to all active networks');
-
-    } catch (error) {
-      console.error('Γ¥î Failed to send hybrid message:', error);
-      throw error;
-    }
-  }
-
-  getPeers(): HybridMeshPeer[] { return Array.from(this.peers.values()); }
   getActiveServices() { return this.activeServices; }
   getConnectionInfo() {
     const status = networkStateManager.getStatus();

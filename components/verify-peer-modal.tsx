@@ -15,7 +15,7 @@ export default function VerifyPeerModal({ isOpen, peerPk, peerLabel, onClose, on
   const [safety, setSafety] = useState<string>('');
   const [pasteSafety, setPasteSafety] = useState<string>('');
   const [status, setStatus] = useState<'unknown' | 'verified' | 'unverified'>('unknown');
-  const normalizedPeerPk = useMemo(() => (peerPk || '').replace(/^0x/i, '').toLowerCase(), [peerPk]);
+  const normalizedPeerPk = useMemo(() => (peerPk || '').replace(/^(nostr-|node-)/, '').replace(/^0x/i, '').toLowerCase(), [peerPk]);
 
   useEffect(() => {
     if (!isOpen) return;

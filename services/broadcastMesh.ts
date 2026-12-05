@@ -210,12 +210,9 @@ class BroadcastMeshService {
       try { this.broadcastChannel.postMessage(messageData); } catch {}
     }
 
-    // 2. Send via Nostr (cross-device) — fire and forget
-    try {
-      if (nostrService.isConnected()) {
-        await nostrService.broadcastMessage(`${this.nostrPrefix}${messageData}`);
-      }
-    } catch {}
+    // 2. No Nostr mirror: this transport is same-device only (BroadcastChannel).
+    //    Cross-device delivery is the hybrid mesh router's job, which only
+    //    sends signed/encrypted frames and never publishes private content.
 
     // ── FIX #2: removed localStorage fallback — it blocked the main thread
     // and provided no benefit over BroadcastChannel for same-device ──

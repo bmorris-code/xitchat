@@ -238,20 +238,30 @@ export class HybridMeshWebRTC {
     };
   }
 
-  sendMessage(content: string) {
+  /**
+   * Send to one peer when targetPeerId is given; otherwise to every open data
+   * channel. Callers only broadcast frames that are public or end-to-end
+   * encrypted (signed public events / NIP-17 gift wraps).
+   */
+  async sendMessage(content: string, targetPeerId?: string): Promise<boolean> {
     const message = {
       id: this.generateMessageId(),
       from: this.myPeerId,
       content,
       timestamp: new Date(),
-      type: 'direct'
+      type: targetPeerId ? 'direct' : 'broadcast'
     };
+    const data = JSON.stringify(message);
+    let sent = false;
     this.peers.forEach(peer => {
-      if (peer.id !== this.myPeerId && // ── FIX #1: never send to self ──
-        peer.dataChannel?.readyState === 'open') {
-        peer.dataChannel.send(JSON.stringify(message));
+      if (peer.id === this.myPeerId) return; // never send to self
+      if (targetPeerId && peer.id !== targetPeerId) return;
+      if (peer.dataChannel?.readyState === 'open') {
+        peer.dataChannel.send(data);
+        sent = true;
       }
     });
+    return sent;
   }
 
   private addPeer(peerId: string, connection: RTCPeerConnection, dataChannel: RTCDataChannel | null) {
