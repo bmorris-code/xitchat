@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { xcEconomy } from '../services/xcEconomy';
-import { hybridMesh } from '../services/hybridMesh';
+import { listenPublicEvents, signTemplate, publishPublicEvent, tagValue, tagValues, coarseGeohash } from '../services/publicEvents';
 import { contactPolicy, defangLinks } from '../services/contactPolicy';
 
 // The Buzz: public posts from real XitChat users only. Every post received is
@@ -73,6 +73,34 @@ const fromMeshItem = (detail: any, myPubkey: string): Shoutout | null => {
   };
 };
 
+// Buzz posts are stored (regular) Nostr events so people who open Buzz later
+// still see them; ephemeral mesh events only reached whoever was looking.
+const BUZZ_KIND = 1;
+const BUZZ_TAG = 'xitchat-buzz';
+
+/** A signed buzz event (already signature-checked and block-filtered by publicEvents). */
+const fromEvent = (ev: { id: string; pubkey: string; created_at: number; content: string; tags: string[][] }, myPubkey: string): Shoutout | null => {
+  const authorPubkey = String(ev.pubkey || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(authorPubkey) || contactPolicy.isBlocked(authorPubkey)) return null;
+  const snippet = cleanText(ev.content, MAX_TEXT);
+  if (!snippet) return null;
+  const cat = String(tagValue(ev as any, 'category') || '').toUpperCase();
+  const category = (CATEGORIES as string[]).includes(cat) ? (cat as PostCategory) : 'GOSSIP';
+  const createdAt = Math.min(Number(ev.created_at) * 1000, Date.now());
+  const label = contactPolicy.contactLabel(authorPubkey);
+  const claimed = cleanText(tagValue(ev as any, 'handle'), 32).replace(/^@/, '');
+  const handle = label || (claimed ? `@${claimed}` : `@${authorPubkey.slice(0, 8)}`);
+  return {
+    id: `${authorPubkey.slice(0, 16)}:${ev.id}`,
+    snippet,
+    category,
+    createdAt,
+    authorPubkey,
+    user: { name: label || handle, handle },
+    isMine: authorPubkey === myPubkey
+  };
+};
+
 const timeAgo = (ts: number) => {
   const m = Math.floor((Date.now() - ts) / 60000);
   if (m < 1) return 'just now';
@@ -121,9 +149,21 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
       updatePosts(prev => (prev.some(p => p.id === post.id) ? prev : [post, ...prev]));
     };
     const handlePolicyChange = () => updatePosts(prev => prev); // re-prune after a block
+    // Stored buzz events: the last 7 days on open, then live.
+    const stopListening = listenPublicEvents(
+      { kinds: [BUZZ_KIND], '#t': [BUZZ_TAG], since: Math.floor((Date.now() - MAX_AGE_MS) / 1000), limit: MAX_POSTS },
+      ev => ev.kind === BUZZ_KIND && tagValues(ev as any, 't').includes(BUZZ_TAG),
+      ev => {
+        const post = fromEvent(ev as any, myPubkey);
+        if (!post) return;
+        updatePosts(prev => (prev.some(p => p.id === post.id) ? prev : [post, ...prev]));
+      }
+    );
+    // Older clients still send ephemeral buzz_item mesh messages.
     window.addEventListener('meshBuzzItem', handleMeshItem);
     window.addEventListener('contactPolicyChanged', handlePolicyChange);
     return () => {
+      stopListening();
       window.removeEventListener('meshBuzzItem', handleMeshItem);
       window.removeEventListener('contactPolicyChanged', handlePolicyChange);
     };
@@ -139,11 +179,14 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
   const handlePostBuzz = () => {
     const text = cleanText(newBuzzText, MAX_TEXT);
     if (!text) return;
-    const rawId = (crypto as any).randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const createdAt = Date.now();
-    const wire = { id: rawId, snippet: text, category: newBuzzCat, createdAt, user: { name: myName, handle: myHandle } };
+    const tags: string[][] = [['t', BUZZ_TAG], ['category', newBuzzCat], ['handle', myHandle.replace(/^@/, '')]];
+    const area = coarseGeohash();
+    if (area) tags.push(['g', area]);
+    const ev = signTemplate(BUZZ_KIND, text, tags);
+    if (!ev) { toast('Identity not ready yet. Try again in a moment.'); return; }
+    const createdAt = ev.created_at * 1000;
     const mine: Shoutout = {
-      id: `${(myPubkey || 'local').slice(0, 16)}:${rawId}`,
+      id: `${(myPubkey || 'local').slice(0, 16)}:${ev.id}`,
       snippet: text,
       category: newBuzzCat,
       createdAt,
@@ -153,8 +196,8 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
     };
     updatePosts(prev => [mine, ...prev]);
 
-    // Public, signed by this device's identity; bridged to Nostr as a public post.
-    hybridMesh.sendMessage(JSON.stringify({ type: 'buzz_item', data: wire }));
+    // Public, signed by this device's identity: Nostr relays + local mesh.
+    void publishPublicEvent(ev);
 
     setNewBuzzText('');
     setShowPostModal(false);
