@@ -69,11 +69,15 @@ export const getXitBotResponseGroq = async (userMessage: string): Promise<string
       top_p: 0.9
     });
 
-    const result = response.choices[0]?.message?.content || getFallbackChatResponse(userMessage);
+    const result = response.choices[0]?.message?.content;
+    if (!result) throw new Error('Empty Groq response');
     chatCache.set(cacheKey, { response: result, timestamp: now });
     return result;
   } catch (error) {
-    return getFallbackChatResponse(userMessage);
+    // Let hybridAI fall through to Gemini / mesh / on-device instead of
+    // returning a canned line that looks like a successful answer.
+    dailyApiCount = Math.max(0, dailyApiCount - 1);
+    throw error;
   }
 };
 
