@@ -1402,6 +1402,12 @@ class HybridMeshService {
             });
             return;
           }
+          if (inner.type === 'xitchat_game') {
+            // Game moves are only taken from private (gift-wrapped) messages;
+            // `from` is the verified sender, never a field from the payload.
+            if (ctx.direct) this.notifyListeners('gameMessage', { from: senderPubkey, data: inner, connectionType });
+            return;
+          }
           if (typeof inner.type === 'string') {
             // Do not treat control packets as user chat messages.
             return;

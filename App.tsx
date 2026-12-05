@@ -40,6 +40,7 @@ import { defaultRoomsService } from './services/defaultRooms';
 import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/installFlow';
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
 import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
+import { gameSession } from './services/games/gameSession';
 import GemmaSetupView from './components/GemmaSetupView';
 import {
   GEMMA_MODEL_URL,
@@ -161,6 +162,9 @@ const App: React.FC = () => {
       return false;
     }
   }, []);
+
+  // Multiplayer games listen for private invites/moves from app start.
+  useEffect(() => { gameSession.start(); }, []);
 
   // XC Economy
   useEffect(() => {
