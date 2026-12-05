@@ -27,7 +27,6 @@ import Onboarding from './components/Onboarding';
 import MarketplaceView from './components/MarketplaceView';
 import ProfileView from './components/ProfileView';
 import NodeShopView from './components/NodeShopView';
-import MeshMarketplaceView from './components/MeshMarketplaceView';
 import QRDiscovery from './components/QRDiscovery';
 import XCDashboard from './components/XCDashboard';
 import GalleryView from './components/GalleryView';
@@ -995,7 +994,7 @@ const App: React.FC = () => {
       const knownKeys = [
         'xitchat_onboarded', 'xitchat_handle', 'xitchat_name', 'xitchat_pubkey',
         'xitchat_avatar', 'xitchat_mood', 'xitchat_uplink_core', 'xitchat_auth_pin',
-        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images',
+        'xitchat_privacy_settings', 'xitchat_default_rooms_joined', 'xitchat_gallery_images', 'xitchat_gallery_v2', 'xitchat_gallery_likes_v1', 'xitchat_trade_v2',
         'xitchat_intelligence_feed', 'xitchat_message_ack', 'xitchat_muted_buzz_nodes',
         'xitchat_geohash_discovery', 'nostr_pubkey', 'identity_secp256k1_sk_hex_v1',
         'mesh_data_store', 'mesh_node_statuses', 'mesh_permissions', 'mesh_transactions',
@@ -1426,15 +1425,17 @@ const App: React.FC = () => {
     }
   };
 
-  const handleMarketplaceContact = (handle: string) => {
+  // Trade board "contact seller": a private chat keyed by the seller's
+  // verified identity key (never by handle). Nothing is sent automatically.
+  const handleMarketplaceContact = (pubkey: string, label: string) => {
+    if (!/^[0-9a-f]{64}$/i.test(pubkey)) return;
     const user: User = {
-      id: `node-${handle}`, name: handle.substring(1), handle,
-      avatar: '/icon-192.png', status: 'Online', mood: 'Trading on the BBS.'
+      id: pubkey.toLowerCase(),
+      name: label.replace(/^@/, '') || `Peer ${pubkey.slice(0, 8)}`,
+      handle: label.startsWith('@') ? label : `@${pubkey.slice(0, 8)}`,
+      avatar: '/icon-192.png', status: 'Online', mood: 'Local Trade'
     };
-    handleOpenChat(user as User);
-    setTimeout(() => {
-      handleSendMessage(`Yo ${handle}, I saw your post on the BBS. Is it still available?`);
-    }, 500);
+    handleOpenChat(user);
   };
 
   const handleNostrPeerChat = (peer: NostrPeer) => {

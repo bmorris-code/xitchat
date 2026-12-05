@@ -389,6 +389,19 @@ class NostrService {
 
   getSecretKeyBytes(): Uint8Array | null { return this.privateKeyBytes; }
 
+  /**
+   * Subscribe to one filter on the connected relays (nostr-tools 2.x takes a
+   * single filter per subscribeMany call). Returns an unsubscribe function, or
+   * null when no relay is connected yet.
+   */
+  subscribeFilter(filter: Record<string, any>, onevent: (event: SignedEvent) => void): (() => void) | null {
+    if (!this.pool || this.connectedRelays.size === 0) return null;
+    const sub = this.pool.subscribeMany(Array.from(this.connectedRelays), filter, {
+      onevent: (event: any) => onevent(event as SignedEvent)
+    });
+    return () => { try { sub?.close?.(); } catch { /* already closed */ } };
+  }
+
   async broadcastMessage(content: string): Promise<boolean> {
     try {
       if (!this.privateKeyBytes || !this.pool || this.connectedRelays.size === 0) {
