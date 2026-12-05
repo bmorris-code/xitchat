@@ -50,7 +50,7 @@ export const getXitBotResponse = async (userMessage: string): Promise<string> =>
   try {
     dailyApiCount++;
     const response = await geminiFetch({
-      model: 'gemini-1.5-flash-001',
+      model: 'gemini-2.5-flash',
       contents: userMessage,
       systemInstruction: SYSTEM_PROMPT,
       temperature: 0.8,
@@ -105,7 +105,7 @@ const getFallbackChatResponse = (userMessage: string): string => {
 export const getQuickReplies = async (lastMessage: string): Promise<string[]> => {
   try {
     const response = await geminiFetch({
-      model: 'gemini-1.5-flash-001',
+      model: 'gemini-2.5-flash',
       contents: `Suggest 3 short, snappy quick replies for this message: "${lastMessage}"`,
       systemInstruction: `You generate quick replies for XitChat.
 Replies must be extremely short (1-3 words max).
@@ -144,7 +144,7 @@ export const getLatestBuzz = async (): Promise<BuzzItem[]> => {
   try {
     lastApiCall = now;
     const response = await geminiFetch({
-      model: 'gemini-1.5-flash-001',
+      model: 'gemini-2.5-flash',
       contents: 'Generate 5 trending news items for the XitChat mesh network buzz feed.',
       systemInstruction: `Create 5 buzz items for XitChat.
 Return JSON with fields title, time, snippet, category.`,

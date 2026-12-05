@@ -3,7 +3,7 @@
 
 import { setCors, rateLimit, clampNumber } from './_lib/guard.js';
 
-const ALLOWED_MODELS = new Set(['gemini-1.5-flash-001', 'gemini-2.0-flash', 'gemini-2.5-flash']);
+const ALLOWED_MODELS = new Set(['gemini-2.5-flash']);
 const MODEL_PATTERN = /^[a-z0-9.\-]+$/;
 const MAX_INPUT_CHARS = 8000;
 const MAX_SYSTEM_CHARS = 4000;
