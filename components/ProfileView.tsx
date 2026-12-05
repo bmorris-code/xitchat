@@ -4,6 +4,7 @@ import { meshDataSync } from '../services/meshDataSync';
 import { realTorService } from '../services/realTorService';
 import { realPowService } from '../services/realPowService';
 import { nostrService } from '../services/nostrService';
+import { nip19 } from 'nostr-tools';
 import { releaseInfo } from '../services/releaseInfo';
 import { trustStore } from '../services/trustStore';
 import { dataSaver, useDataSaver } from '../services/dataSaver';
@@ -96,6 +97,9 @@ const ProfileView: React.FC<ProfileViewProps> = ({
   const [powStats, setPowStats] = useState<any>(null);
   const [showNostrKeys, setShowNostrKeys] = useState(false);
   const [nostrKeys, setNostrKeys] = useState({ pub: '' });
+  const npub = (() => {
+    try { return /^[0-9a-f]{64}$/i.test(nostrKeys.pub) ? nip19.npubEncode(nostrKeys.pub.toLowerCase()) : ''; } catch { return ''; }
+  })();
   // Added contacts and verified ones (verified = safety number checked).
   const [verifiedPeers, setVerifiedPeers] = useState<ContactEntry[]>([]);
   const dataSaverOn = useDataSaver();
@@ -351,8 +355,17 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="bg-[#080808] border border-current border-opacity-20 p-4 space-y-2">
                   <p className="text-[8px] font-bold opacity-30 uppercase tracking-widest text-white/40">public_key (npub)</p>
                   <div className="flex items-center gap-2">
-                    <code className="text-[10px] text-white opacity-80 break-all flex-1">{nostrKeys.pub}</code>
-                    <button onClick={() => copyToClipboard(nostrKeys.pub)} className="text-current hover:scale-110 transition-transform">
+                    <code className="text-[10px] text-white opacity-80 break-all flex-1">{npub || '…'}</code>
+                    {npub && (
+                      <button onClick={() => copyToClipboard(npub)} className="text-current hover:scale-110 transition-transform" title="Copy npub">
+                        <i className="fa-solid fa-copy"></i>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[8px] font-bold opacity-30 uppercase tracking-widest text-white/40 pt-2">hex</p>
+                  <div className="flex items-center gap-2">
+                    <code className="text-[9px] text-white opacity-50 break-all flex-1">{nostrKeys.pub}</code>
+                    <button onClick={() => copyToClipboard(nostrKeys.pub)} className="text-current hover:scale-110 transition-transform" title="Copy hex key">
                       <i className="fa-solid fa-copy"></i>
                     </button>
                   </div>
