@@ -60,6 +60,10 @@ public class MeshServicePlugin extends Plugin {
                 call.reject(error);
                 return;
             }
+            JSObject ret = status();
+            ret.put("running", true); // async start in flight
+            call.resolve(ret);
+            return;
         }
         call.resolve(status());
     }

@@ -5,6 +5,7 @@ import { INITIAL_CHATS } from './constants';
 import { streamXitBotResponse, hybridAI } from './services/hybridAI';
 import { meshDataSync } from './services/meshDataSync';
 import { hybridMesh } from './services/hybridMesh';
+import { meshService } from './services/meshService';
 import { enhancedDiscovery } from './services/enhancedDiscovery';
 import { realtimeRadar, RadarPeer } from './services/realtimeRadar';
 import { presenceBeacon } from './services/presenceBeacon';
@@ -389,6 +390,12 @@ const App: React.FC = () => {
           setRealTransportGuard({ blocked: false, reason: 'Using Nostr for connectivity' });
         } else {
           setRealTransportGuard({ blocked: false, reason: '' });
+        }
+
+        // Keep BLE/Wi-Fi Direct alive in the background (Android foreground service).
+        // Only once onboarding is done; native side also checks BLE permissions + the user toggle.
+        if (hasRealLocalTransport && localStorage.getItem('xitchat_onboarded') === 'true') {
+          meshService.startIfEnabled().catch(() => {});
         }
 
         handshakePersistence.startBackgroundMaintenance();
@@ -989,6 +996,10 @@ const App: React.FC = () => {
     // This call adds Bluetooth + WiFi Direct without re-subscribing everything.
     // Native transports (Bluetooth/WiFi Direct) are started as part of hybridMesh.initialize()
     
+    // Permissions were granted during onboarding — start the background mesh service
+    // (no-op on web; respects the "Keep mesh running in background" toggle).
+    meshService.startIfEnabled().catch(() => {});
+
     try {
       await defaultRoomsService.initializeDefaultRooms();
     } catch (error) {
