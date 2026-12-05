@@ -4,13 +4,19 @@
 //
 // Storage: the 32-byte secret key is encrypted at rest with the device's
 // non-extractable AES-GCM master key (IndexedDB, see secure-key-store.ts) and
-// the ciphertext is kept in localStorage. Older builds stored the key as
-// plaintext under `xitchat_nostr_key`; that copy is migrated and deleted on
-// first run. If WebCrypto/IndexedDB is unavailable the key is kept in memory
-// for the session only and re-generated next launch (never written in the clear).
+// the ciphertext is kept in localStorage. Older builds stored the key under
+// `xitchat_nostr_key`, either as plaintext or in the `{"_sv":1,…}` encrypted
+// form; both are migrated (same npub), and the old copy is removed only after
+// the new encrypted copy has been written AND read back successfully.
+//
+// Stored key material is never overwritten or deleted on a failure. If secure
+// storage is unavailable, or a stored identity cannot be decrypted, the app
+// runs with a session-only key (isEphemeral() === true), leaves every stored
+// record untouched, and raises an `identityWarning` window event.
 
 import * as nostrTools from 'nostr-tools';
 import { getOrCreateDeviceMasterKey } from './secure-key-store';
+import { localStorageService } from './localStorageService';
 
 const ENCRYPTED_KEY_STORAGE = 'xitchat_identity_v2';
 const LEGACY_NOSTR_KEY = 'xitchat_nostr_key';               // localStorageService prefix + 'nostr_key'
@@ -44,22 +50,61 @@ function fromB64(b64: string): Uint8Array {
   return out;
 }
 
-function readLegacyHexKey(): string | null {
+function isHexKey(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
+}
+
+/** Old builds: plaintext hex (quoted or not) or the {"_sv":1,…} encrypted form. */
+async function readLegacyHexKey(): Promise<string | null> {
   try {
     const raw = localStorage.getItem(LEGACY_NOSTR_KEY);
     if (!raw) return null;
     let value: unknown = raw;
     try { value = JSON.parse(raw); } catch { /* stored unquoted */ }
-    return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null;
+    if (isHexKey(value)) return value.toLowerCase();
+    if (raw.startsWith('{"_sv":1,')) {
+      // Decrypts through the same path the old build used to write it.
+      const decrypted = await localStorageService.retrieveData('nostr_key');
+      if (isHexKey(decrypted)) return decrypted.toLowerCase();
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+async function encryptKey(masterKey: CryptoKey, sk: Uint8Array): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, masterKey, new Uint8Array(sk) as BufferSource));
+  return JSON.stringify({ iv: toB64(iv), ct: toB64(ct) });
+}
+
+async function decryptKey(masterKey: CryptoKey, stored: string): Promise<Uint8Array | null> {
+  const { iv, ct } = JSON.parse(stored);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(iv) as BufferSource }, masterKey, fromB64(ct) as BufferSource);
+  const bytes = new Uint8Array(plain);
+  return bytes.length === 32 ? bytes : null;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** Serialises identity set-up across tabs when the browser supports it. */
+async function withIdentityLock<T>(fn: () => Promise<T>): Promise<T> {
+  const locks = (typeof navigator !== 'undefined' ? (navigator as any).locks : undefined);
+  if (locks?.request) return locks.request('xitchat-identity', fn);
+  return fn();
 }
 
 class IdentityService {
   private secretKey: Uint8Array | null = null;
   private publicKey: string | null = null;
   private initPromise: Promise<void> | null = null;
+  private ephemeral = false;
+  private loadError: string | null = null;
 
   /** Loads (or creates) the identity. Safe to call many times. */
   init(): Promise<void> {
@@ -73,59 +118,97 @@ class IdentityService {
     return this.initPromise;
   }
 
-  private async load(): Promise<void> {
-    let sk: Uint8Array | null = null;
-    let masterKey: CryptoKey | null = null;
+  private load(): Promise<void> {
+    return withIdentityLock(() => this.loadLocked());
+  }
 
+  private async loadLocked(): Promise<void> {
+    let masterKey: CryptoKey | null = null;
     try {
       masterKey = await getOrCreateDeviceMasterKey();
     } catch (e) {
-      console.warn('[identity] secure storage unavailable; key will not persist', e);
+      console.warn('[identity] secure storage unavailable', e);
     }
 
-    // 1. Encrypted key from a previous run
-    if (masterKey) {
-      try {
-        const stored = localStorage.getItem(ENCRYPTED_KEY_STORAGE);
-        if (stored) {
-          const { iv, ct } = JSON.parse(stored);
-          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(iv) as BufferSource }, masterKey, fromB64(ct) as BufferSource);
-          const bytes = new Uint8Array(plain);
-          if (bytes.length === 32) sk = bytes;
-        }
-      } catch (e) {
-        console.warn('[identity] could not decrypt stored identity', e);
+    const stored = localStorage.getItem(ENCRYPTED_KEY_STORAGE);
+
+    // 1. Encrypted identity from a previous run (the normal case).
+    if (stored) {
+      let sk: Uint8Array | null = null;
+      if (masterKey) {
+        try { sk = await decryptKey(masterKey, stored); } catch (e) { console.warn('[identity] stored identity did not decrypt', e); }
       }
+      if (sk) { this.adopt(sk, false); return; }
+      // Never overwrite or delete a stored identity we could not read: it may
+      // become readable again (e.g. IndexedDB recovers). Run on a session key.
+      this.adoptSessionKey(await readLegacyHexKey(),
+        masterKey ? 'Your saved identity could not be unlocked on this device.' : 'Secure storage is unavailable.');
+      return;
     }
 
-    // 2. Migrate the plaintext key written by older builds (keeps the same npub)
-    if (!sk) {
-      const legacy = readLegacyHexKey();
-      if (legacy) sk = hexToBytes(legacy);
+    // 2. No encrypted identity yet: migrate an older build's key, or create one.
+    const legacyHex = await readLegacyHexKey();
+    if (!masterKey) {
+      // Can't store safely. Leave any legacy copy exactly where it is.
+      this.adoptSessionKey(legacyHex, 'Secure storage is unavailable.');
+      return;
     }
 
-    // 3. New identity
-    if (!sk) sk = nostrTools.generateSecretKey();
+    const sk = legacyHex ? hexToBytes(legacyHex) : nostrTools.generateSecretKey();
+    try {
+      const record = await encryptKey(masterKey, sk);
+      localStorage.setItem(ENCRYPTED_KEY_STORAGE, record);
+      // Read back before removing anything the identity could be rebuilt from.
+      const check = await decryptKey(masterKey, localStorage.getItem(ENCRYPTED_KEY_STORAGE) || '');
+      if (!check || !sameBytes(check, sk)) throw new Error('read-back mismatch');
+    } catch (e) {
+      console.warn('[identity] failed to persist encrypted identity', e);
+      // No record existed before this call, so whatever is there now is our
+      // own unverified write. Remove it; the legacy copy (if any) is untouched.
+      try { localStorage.removeItem(ENCRYPTED_KEY_STORAGE); } catch { /* ignore */ }
+      this.adoptSessionKey(legacyHex, 'Your identity could not be saved on this device.');
+      return;
+    }
 
+    // Safely stored: now remove plaintext/legacy copies of secret keys.
+    try {
+      if (legacyHex) localStorage.removeItem(LEGACY_NOSTR_KEY);
+      localStorage.removeItem(LEGACY_IDENTITY_KEY); // old safety-number key, plaintext, no longer used
+      localStorage.removeItem(LEGACY_RSA_KEYPAIR);  // retired RSA keypair, plaintext JWK
+    } catch { /* ignore */ }
+    this.adopt(sk, false);
+  }
+
+  private adopt(sk: Uint8Array, ephemeral: boolean) {
     this.secretKey = sk;
     this.publicKey = nostrTools.getPublicKey(sk);
-
-    if (masterKey) {
-      try {
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, masterKey, new Uint8Array(sk) as BufferSource));
-        localStorage.setItem(ENCRYPTED_KEY_STORAGE, JSON.stringify({ iv: toB64(iv), ct: toB64(ct) }));
-        // Only remove plaintext copies once the encrypted copy is safely written.
-        localStorage.removeItem(LEGACY_NOSTR_KEY);
-        localStorage.removeItem(LEGACY_IDENTITY_KEY);
-        localStorage.removeItem(LEGACY_RSA_KEYPAIR);
-      } catch (e) {
-        console.warn('[identity] failed to persist encrypted identity', e);
-      }
+    this.ephemeral = ephemeral;
+    if (!ephemeral) {
+      // Public key is not secret; other services read it for display/presence.
+      try { localStorage.setItem('xitchat_pubkey', this.publicKey); } catch { /* ignore */ }
     }
+  }
 
-    // Public key is not secret; other services read it for display/presence.
-    try { localStorage.setItem('xitchat_pubkey', this.publicKey); } catch { /* ignore */ }
+  /** Session-only identity: nothing is written, nothing is deleted. */
+  private adoptSessionKey(legacyHex: string | null, reason: string) {
+    this.loadError = reason;
+    this.adopt(legacyHex ? hexToBytes(legacyHex) : nostrTools.generateSecretKey(), true);
+    console.warn(`[identity] ${reason} Using a temporary identity for this session.`);
+    try {
+      window.dispatchEvent(new CustomEvent('identityWarning', { detail: { reason, ephemeral: true } }));
+      window.dispatchEvent(new CustomEvent('newTransmission', {
+        detail: { message: `IDENTITY: ${reason} This session uses a temporary identity; restart the app to retry.`, type: 'system' }
+      }));
+    } catch { /* non-browser */ }
+  }
+
+  /** True when running on a temporary key that will not survive a restart. */
+  isEphemeral(): boolean {
+    return this.ephemeral;
+  }
+
+  getLoadError(): string | null {
+    return this.loadError;
   }
 
   /** Secret key bytes. Throws if init() has not completed. */
@@ -145,7 +228,9 @@ class IdentityService {
 
   async getPublicKeyHex(): Promise<IdentityPublicKey> {
     await this.init();
-    return this.publicKey!;
+    const pk = this.publicKey;
+    if (!pk) throw new Error('Identity not initialised');
+    return pk;
   }
 
   /**
@@ -172,6 +257,8 @@ class IdentityService {
     this.secretKey = null;
     this.publicKey = null;
     this.initPromise = null;
+    this.ephemeral = false;
+    this.loadError = null;
     try {
       localStorage.removeItem(ENCRYPTED_KEY_STORAGE);
       localStorage.removeItem(LEGACY_NOSTR_KEY);
