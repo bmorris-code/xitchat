@@ -39,6 +39,7 @@ import { persistChats, loadPersistedChats } from './services/chatPersistence';
 import { defaultRoomsService } from './services/defaultRooms';
 import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/installFlow';
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
+import InvitePanel from './components/InvitePanel';
 import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
 import { gameSession } from './services/games/gameSession';
 import { resolveRecipient, roomIdFromName, cleanNick, loadSavedContacts, type ChatCommand } from './services/chatCommands';
@@ -1851,10 +1852,7 @@ const App: React.FC = () => {
             <div className="max-w-md w-full border-2 border-current bg-[#050505] p-8 shadow-[0_0_50px_currentColor] text-center">
               <h3 className="text-xl font-bold uppercase tracking-widest mb-6 glow-text">invite_peer.exe</h3>
               <p className="text-xs opacity-60 mb-8 italic">Scan your surroundings for active mesh nodes or share your node ID.</p>
-              <div className="p-4 border border-current border-dashed mb-8">
-                <p className="text-[10px] opacity-40 uppercase tracking-[0.3em] mb-2">your_node_id</p>
-                <p className="text-lg font-black text-white">48F2-A812-{myHandle.toUpperCase()}</p>
-              </div>
+              <InvitePanel />
               <button onClick={() => setShowInviteModal(false)} className="terminal-btn active w-full py-4 uppercase font-bold text-xs tracking-widest">close_scanner</button>
             </div>
           </div>

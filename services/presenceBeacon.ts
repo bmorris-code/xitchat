@@ -3,7 +3,11 @@
 
 import { nodeRoleService, NodeRole } from './nodeRoles';
 import { identityService } from './identityService';
-import { nostrService, NostrPresenceEvent } from './nostrService';
+import { nostrService } from './nostrService';
+import { encodeGeohash, coarsen, PRESENCE_PRECISION } from './geo';
+
+const RADAR_VISIBLE_KEY = 'xitchat_radar_visible';
+const NOSTR_PRESENCE_INTERVAL_MS = 60_000;
 
 export interface PresenceBeaconPeer {
   pubkey: string;
@@ -82,7 +86,6 @@ class PresenceBeaconService {
     this.ensureBroadcastChannel();
     this.setupMobileOptimizations();
     this.setupNodeRoleIntegration();
-    this.setupNostrIntegration();
   }
 
   private detectMobile(): boolean {
@@ -105,68 +108,59 @@ class PresenceBeaconService {
     }
   }
 
+  /**
+   * Nostr presence wiring. Called from start() (not the constructor) so a
+   * stop()/start() cycle — e.g. React StrictMode remounts — re-subscribes.
+   * Nostr usually connects AFTER the beacon starts, so the 'initialized'
+   * event triggers an immediate publish; the 60 s timer checks connectivity
+   * itself instead of being set up only if Nostr was already up at start.
+   * Incoming Nostr presence is consumed by realtimeRadar directly.
+   */
   private setupNostrIntegration(): void {
+    this.nostrUnsubs.forEach(u => { try { u(); } catch {} });
+    this.nostrUnsubs = [];
     this.isNostrAvailable = nostrService.isConnected();
 
-    // ── FIX #3: store all nostr unsub functions ──
     this.nostrUnsubs.push(
       nostrService.subscribe('initialized', () => {
         this.isNostrAvailable = true;
+        nostrService.setPresenceArea(this.currentGeohash || undefined);
+        void this.publishPresenceToNostr();
       })
     );
-
     this.nostrUnsubs.push(
       nostrService.subscribe('disconnected', () => {
         this.isNostrAvailable = false;
       })
     );
-
-    // ── FIX #1: presenceBeacon is the single source of truth for Nostr presence ──
-    // realtimeRadar subscribes to presenceBeacon.peersUpdated, not nostrService directly.
-    this.nostrUnsubs.push(
-      nostrService.subscribe('presenceEvent', (presenceData) => {
-        this.handleNostrPresenceEvent(presenceData);
-      })
-    );
   }
 
-  private handleNostrPresenceEvent(presenceData: any): void {
-    const presencePeer: PresenceBeaconPeer = {
-      pubkey: presenceData.pubkey,
-      name: presenceData.name,
-      handle: presenceData.handle,
-      device: presenceData.device,
-      role: presenceData.role,
-      caps: presenceData.caps,
-      rooms: presenceData.rooms,
-      lastSeen: presenceData.timestamp,
-      ttl: presenceData.ttl,
-      signalStrength: presenceData.signalStrength,
-      geohash: presenceData.geohash,
-      timestamp: presenceData.timestamp
-    };
+  /** "Show me on radar" (default on). Off = stop publishing and tell others to drop us. */
+  isRadarVisible(): boolean {
+    try { return localStorage.getItem(RADAR_VISIBLE_KEY) !== 'false'; } catch { return true; }
+  }
 
-    this.peers.set(presencePeer.pubkey, presencePeer);
-    this.notifyListeners('peersUpdated', this.getPeers());
+  async setRadarVisible(visible: boolean): Promise<void> {
+    try { localStorage.setItem(RADAR_VISIBLE_KEY, visible ? 'true' : 'false'); } catch {}
+    this.notifyListeners('visibilityChanged', visible);
+    if (visible) {
+      await this.publishPresenceToNostr();
+    } else if (nostrService.isConnected()) {
+      // Presence is a replaceable event: overwrite it with a hidden marker.
+      await nostrService.publishPresenceEvent({ hidden: true }).catch(() => false);
+    }
   }
 
   private async publishPresenceToNostr(): Promise<void> {
-    if (!this.isNostrAvailable || !this.myPresence || !this.isRunning) return;
+    const available = this.isNostrAvailable || nostrService.isConnected();
+    if (!available || !this.myPresence || !this.isRunning) return;
+    if (!this.isRadarVisible()) return;
     try {
-      const nostrPresence: NostrPresenceEvent = {
-        pubkey: this.myPresence.pubkey,
-        name: this.myPresence.name,
+      await nostrService.publishPresenceEvent({
         handle: this.myPresence.handle,
-        device: this.myPresence.device,
-        role: this.myPresence.role,
-        caps: this.myPresence.caps,
-        rooms: this.myPresence.rooms,
-        ttl: this.myPresence.ttl,
-        timestamp: this.myPresence.timestamp,
-        geohash: this.myPresence.geohash,
-        signalStrength: this.myPresence.signalStrength
-      };
-      await nostrService.publishPresenceEvent(nostrPresence);
+        geohash: coarsen(this.currentGeohash || '', PRESENCE_PRECISION) || undefined,
+        caps: this.myPresence.caps
+      });
     } catch (error) {
       console.debug('Failed to publish presence to Nostr:', error);
     }
@@ -330,22 +324,21 @@ class PresenceBeaconService {
     this.isRunning = true;
     this.retryCount = 0;
     this.ensureBroadcastChannel();
+    this.setupNostrIntegration();
     this.startGeohashUpdates();
     this.heartbeatLoop();
 
-    // ── FIX #2: Nostr published on 60s timer ONLY — not also inside broadcastPresence ──
+    // Nostr presence refresh: always scheduled; each tick checks connectivity.
     if (this.nostrPublishTimer) clearInterval(this.nostrPublishTimer);
-    if (this.isNostrAvailable) {
-      this.nostrPublishTimer = setInterval(() => this.publishPresenceToNostr(), 60000);
-    }
+    this.nostrPublishTimer = setInterval(() => this.publishPresenceToNostr(), NOSTR_PRESENCE_INTERVAL_MS);
 
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
     this.cleanupTimer = setInterval(() => this.cleanupExpiredPeers(), 5000);
 
     await this.broadcastPresence();
 
-    // One initial Nostr publish only
-    if (this.isNostrAvailable) await this.publishPresenceToNostr();
+    // Initial publish if Nostr is already up (otherwise 'initialized' does it).
+    await this.publishPresenceToNostr();
   }
 
   async stop(): Promise<void> {
@@ -390,35 +383,32 @@ class PresenceBeaconService {
     this.updateGeohash();
   }
 
+  /**
+   * Coarse location only: a 5-char geohash (~5 km cell). Low accuracy is
+   * requested on purpose. With no permission, presence has no area and the
+   * radar shows the peer as "unknown area" — never a made-up location.
+   */
   private async updateGeohash(): Promise<void> {
     try {
-      const radarLocation = (window as any).realtimeRadar?.myCurrentLocation;
-      if (radarLocation?.geohash) { this.currentGeohash = radarLocation.geohash; return; }
-
-      if (navigator.geolocation) {
-        const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 5000, maximumAge: 300000 });
-        });
-        this.currentGeohash = this.coordsToGeohash(position.coords.latitude, position.coords.longitude);
+      if (!navigator.geolocation) return;
+      const position = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 });
+      });
+      const next = encodeGeohash(position.coords.latitude, position.coords.longitude, PRESENCE_PRECISION);
+      if (!next) return;
+      const changed = next !== this.currentGeohash;
+      this.currentGeohash = next;
+      if (changed) {
+        nostrService.setPresenceArea(next);
+        this.notifyListeners('geohashChanged', next);
+        void this.publishPresenceToNostr();
       }
     } catch {
-      if (!this.currentGeohash) this.currentGeohash = '428F';
+      // Permission denied or unavailable: keep the last real value (or none).
     }
   }
 
-  private coordsToGeohash(lat: number, lng: number): string {
-    let geohash = '';
-    let latMin = -90, latMax = 90, lngMin = -180, lngMax = 180;
-    for (let i = 0; i < 3; i++) {
-      const latMid = (latMin + latMax) / 2;
-      const lngMid = (lngMin + lngMax) / 2;
-      geohash += lat >= latMid ? '1' : '0';
-      if (lat >= latMid) latMin = latMid; else latMax = latMid;
-      geohash += lng >= lngMid ? '1' : '0';
-      if (lng >= lngMid) lngMin = lngMid; else lngMax = lngMid;
-    }
-    return geohash;
-  }
+  getCurrentGeohash(): string | null { return this.currentGeohash; }
 
   private async broadcastPresence(): Promise<void> {
     if (!this.myPresence) return;
