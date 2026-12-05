@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Chat } from '../types';
 import { nostrService } from '../services/nostrService';
 import { hybridMesh } from '../services/hybridMesh';
+import { defangLinks } from '../services/contactPolicy';
 
 interface ChatListProps {
   chats: Chat[];
@@ -14,6 +15,7 @@ interface ChatListProps {
 const ChatList: React.FC<ChatListProps> = ({ chats, activeChatId, onChatSelect, onInviteNode, className = "" }) => {
   const [meshStatus, setMeshStatus] = useState({ connected: false, peerCount: 0 });
   const [typingPeers, setTypingPeers] = useState<Set<string>>(new Set());
+  const [showRequests, setShowRequests] = useState(true);
 
   const sanitizePreview = (text: string): string => {
     const value = (text || '').trim();
@@ -66,38 +68,10 @@ const ChatList: React.FC<ChatListProps> = ({ chats, activeChatId, onChatSelect, 
   // ── FIX #2: hoist nostrPeers lookup outside map — avoids O(n) alloc per chat per render ──
   const nostrPeers = nostrService.getPeers();
 
-  return (
-    <div className={`w-full md:w-80 h-full overflow-hidden border-r border-[#004400] flex flex-col bg-black pt-safe ${className}`}>
-      <div className="p-4 md:p-6 border-b border-[#004400]">
-        <div className="flex items-center justify-between mb-1 gap-2">
-          <h1 className="text-xl md:text-2xl font-black uppercase tracking-tighter glow-text">
-            xitchat
-          </h1>
-          <span className={`text-[10px] uppercase font-bold transition-colors ${meshStatus.connected ? 'text-[#00ff41]' : 'text-red-500'}`}>
-            MESH: {meshStatus.connected ? `${meshStatus.peerCount} NODES` : 'OFFLINE'}
-          </span>
-        </div>
-        <p className="text-[9px] text-[#006600] italic leading-tight mt-1">
-          decentralized geohash messaging
-        </p>
-      </div>
+  const requestChats = chats.filter(c => c.isRequest);
+  const mainChats = chats.filter(c => !c.isRequest);
 
-      <div className="flex-1 overflow-y-auto py-4 no-scrollbar">
-        <div className="text-[10px] font-bold text-[#004400] px-4 mb-4 flex items-center justify-between uppercase tracking-widest">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <i className="fa-solid fa-network-wired text-[8px] flex-shrink-0"></i>
-            <span className="truncate">active_nodes</span>
-          </div>
-          <button
-            onClick={onInviteNode}
-            className="text-[9px] border border-current border-opacity-20 px-2 py-1 hover:border-opacity-100 transition-colors flex-shrink-0 whitespace-nowrap gap-1"
-            title="Invite peer"
-          >
-            + SCAN
-          </button>
-        </div>
-
-        {chats.map((chat) => {
+  const renderChatRow = (chat: Chat) => {
           // ── FIX #2: use hoisted nostrPeers instead of calling getPeers() per chat ──
           const isOnline =
             chat.participant.status === 'Online' ||
@@ -145,12 +119,58 @@ const ChatList: React.FC<ChatListProps> = ({ chats, activeChatId, onChatSelect, 
                 <p className={`text-[11px] truncate mt-0.5 transition-colors ${
                   isTyping ? 'text-[#00ff41] italic' : 'text-[#006600] group-hover:text-[#00aa22]'
                 }`}>
-                  &gt; {isTyping ? 'typing...' : sanitizePreview(chat.lastMessage)}
+                  &gt; {isTyping ? 'typing...' : chat.isRequest ? defangLinks(sanitizePreview(chat.lastMessage)) : sanitizePreview(chat.lastMessage)}
                 </p>
               </div>
             </button>
           );
-        })}
+  };
+
+  return (
+    <div className={`w-full md:w-80 h-full overflow-hidden border-r border-[#004400] flex flex-col bg-black pt-safe ${className}`}>
+      <div className="p-4 md:p-6 border-b border-[#004400]">
+        <div className="flex items-center justify-between mb-1 gap-2">
+          <h1 className="text-xl md:text-2xl font-black uppercase tracking-tighter glow-text">
+            xitchat
+          </h1>
+          <span className={`text-[10px] uppercase font-bold transition-colors ${meshStatus.connected ? 'text-[#00ff41]' : 'text-red-500'}`}>
+            MESH: {meshStatus.connected ? `${meshStatus.peerCount} NODES` : 'OFFLINE'}
+          </span>
+        </div>
+        <p className="text-[9px] text-[#006600] italic leading-tight mt-1">
+          decentralized geohash messaging
+        </p>
+      </div>
+
+      <div className="flex-1 overflow-y-auto py-4 no-scrollbar">
+        <div className="text-[10px] font-bold text-[#004400] px-4 mb-4 flex items-center justify-between uppercase tracking-widest">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <i className="fa-solid fa-network-wired text-[8px] flex-shrink-0"></i>
+            <span className="truncate">active_nodes</span>
+          </div>
+          <button
+            onClick={onInviteNode}
+            className="text-[9px] border border-current border-opacity-20 px-2 py-1 hover:border-opacity-100 transition-colors flex-shrink-0 whitespace-nowrap gap-1"
+            title="Invite peer"
+          >
+            + SCAN
+          </button>
+        </div>
+
+        {requestChats.length > 0 && (
+          <div className="mb-2">
+            <button
+              onClick={() => setShowRequests(v => !v)}
+              className="w-full px-4 py-2 flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-amber-400 hover:bg-amber-500/5"
+            >
+              <span><i className="fa-solid fa-inbox text-[9px] mr-2"></i>message_requests ({requestChats.length})</span>
+              <span>{showRequests ? 'hide' : 'show'}</span>
+            </button>
+            {showRequests && requestChats.map(renderChatRow)}
+          </div>
+        )}
+
+        {mainChats.map(renderChatRow)}
       </div>
 
       <div className="p-4 border-t border-[#004400] hidden md:block">

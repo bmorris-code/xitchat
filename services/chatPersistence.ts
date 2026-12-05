@@ -4,6 +4,7 @@
  * Runs silently in the background — app state unchanged.
  */
 import { Chat, Message } from '../types';
+import { contactPolicy } from './contactPolicy';
 
 const STORAGE_KEY = 'xitchat_chats_v2';
 const MAX_MESSAGES_PER_CHAT = 200;
@@ -65,7 +66,19 @@ export const loadPersistedChats = (): Chat[] | null => {
     const parsed = JSON.parse(raw) as Chat[];
     if (!Array.isArray(parsed)) return null;
     // ── FIX #2: filter out any chats that lost their participant during save ──
-    return parsed.filter(c => c?.id && c?.participant?.id);
+    return parsed
+      .filter(c => c?.id && c?.participant?.id)
+      // Blocked senders' chats stay gone.
+      .filter(c => !contactPolicy.isBlocked(c.participant.id))
+      // Chats saved before message requests existed: a private chat with a
+      // key the user never added and never wrote to is a request.
+      .map(c => {
+        if (c.isRequest !== undefined || c.type !== 'private') return c;
+        const isPubkeyChat = /^[0-9a-f]{64}$/i.test(c.participant.id);
+        const iWrote = (c.messages || []).some(m => m.senderId === 'me');
+        const isRequest = isPubkeyChat && !iWrote && !contactPolicy.isAllowed(c.participant.id);
+        return isRequest ? { ...c, isRequest: true } : c;
+      });
   } catch {
     console.warn('[chatPersistence] Failed to parse saved chats');
     return null;

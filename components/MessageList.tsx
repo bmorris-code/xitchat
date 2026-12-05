@@ -4,6 +4,7 @@ import { Message, Chat } from '../types';
 import SecureImageView from './SecureImageView';
 import SecureMessageView from './SecureMessageView';
 import { encryptionService } from '../services/encryptionService';
+import { defangLinks, contactPolicy } from '../services/contactPolicy';
 
 interface MessageListProps {
   messages: Message[];
@@ -97,7 +98,21 @@ const MessageList: React.FC<MessageListProps> = ({
 
   const renderMessageContent = (msg: Message) => {
     // Determine text: decrypted if available
-    const displayText = decryptedTexts[msg.id] || msg.text;
+    const rawText = decryptedTexts[msg.id] || msg.text;
+    // Message requests from unknown senders: links are defanged (not tappable)
+    // and media is not loaded until the user accepts the request.
+    const displayText = chat.isRequest ? defangLinks(rawText) : rawText;
+
+    if (chat.isRequest && (msg.imageUrl || msg.videoUrl)) {
+      return (
+        <div className="space-y-2">
+          {displayText && <p className="text-current break-words">{displayText}</p>}
+          <p className="text-[10px] uppercase tracking-widest text-amber-400/80 border border-amber-500/30 bg-amber-500/5 px-2 py-1 inline-block">
+            {msg.videoUrl ? 'video' : 'image'} hidden: accept the request to view
+          </p>
+        </div>
+      );
+    }
 
     if (msg.imageUrl) {
       return (
@@ -144,10 +159,18 @@ const MessageList: React.FC<MessageListProps> = ({
   };
 
   const getProtocolTag = (msg: Message) => {
-    if (chat.type === 'room') return 'MESH';
+    if (chat.type === 'room') return 'ROOM';
     if (msg.senderId === 'xit-bot') return 'AI';
     if (msg.senderId === 'system') return 'SYS';
-    return 'P2P';
+    switch (msg.via) {
+      case 'nostr': return 'NOSTR';
+      case 'bluetooth': return 'BLUETOOTH';
+      case 'wifi': return 'WIFI';
+      case 'relay': return 'LAN';
+      case 'webrtc': return 'WEBRTC';
+      case 'broadcast': return 'LOCAL';
+      default: return msg.senderId === 'me' ? 'SENT' : 'MESH';
+    }
   };
 
   const getDeliveryLabel = (msg: Message): string | null => {
@@ -166,8 +189,11 @@ const MessageList: React.FC<MessageListProps> = ({
   const getVerificationTag = (msg: Message): { label: string; className: string } | null => {
     if (msg.senderId === 'me') return null;
     if (!msg.signerPk) return null;
-    if (msg.verified) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
-    return { label: 'UNVERIFIED', className: 'text-amber-400 border-amber-500/40 bg-amber-500/10' };
+    // VERIFIED = a contact the user added (invite or safety number). Every
+    // accepted message is signed, so a valid signature alone proves nothing
+    // about who the sender is.
+    if (contactPolicy.isKnownContact(msg.signerPk)) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
+    return { label: 'UNKNOWN SENDER', className: 'text-amber-400 border-amber-500/40 bg-amber-500/10' };
   };
 
   const isProtocolNoise = (text?: string): boolean => {
@@ -214,7 +240,7 @@ const MessageList: React.FC<MessageListProps> = ({
                   {getVerificationTag(msg)!.label}
                 </span>
               )}
-              {getVerificationTag(msg)?.label === 'UNVERIFIED' && msg.signerPk && onVerifyPeer && (
+              {getVerificationTag(msg)?.label === 'UNKNOWN SENDER' && !chat.isRequest && msg.signerPk && onVerifyPeer && (
                 <button
                   onClick={() => onVerifyPeer(msg.signerPk!, msg.senderHandle || chat.participant.handle)}
                   className="text-[7px] font-black border px-1 uppercase tracking-tighter ml-1 text-amber-300 border-amber-500/40 bg-amber-500/5 hover:bg-amber-500/10"

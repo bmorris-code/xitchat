@@ -44,6 +44,8 @@ export interface Message {
   deliveryDetail?: string;
   verified?: boolean;
   signerPk?: string;
+  /** Transport the message arrived on (nostr, bluetooth, wifi, relay, webrtc, broadcast). */
+  via?: string;
   imageUrl?: string;
   videoUrl?: string;
   replyTo?: {
@@ -71,6 +73,8 @@ export interface Chat {
   messages: Message[];
   isEncrypted?: boolean;
   isTyping?: boolean;
+  /** Message request from a sender who is not a known contact; hidden from the main list until accepted. */
+  isRequest?: boolean;
 }
 
 export type View = 'chats' | 'map' | 'apps' | 'tradepost' | 'joebanker' | 'buzz' | 'gallery' | 'rooms' | 'games' | 'profile' | 'settings' | 'marketplace' | 'native' | 'xc_dashboard';

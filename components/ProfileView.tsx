@@ -6,6 +6,7 @@ import { realPowService } from '../services/realPowService';
 import { nostrService } from '../services/nostrService';
 import { releaseInfo } from '../services/releaseInfo';
 import { trustStore, type VerifiedPeer } from '../services/trustStore';
+import { contactPolicy } from '../services/contactPolicy';
 import { downloadApk } from '../services/installFlow';
 
 import { localMeshRelay } from '../services/localMeshRelay';
@@ -95,6 +96,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
   const [showNostrKeys, setShowNostrKeys] = useState(false);
   const [nostrKeys, setNostrKeys] = useState({ pub: '' });
   const [verifiedPeers, setVerifiedPeers] = useState<VerifiedPeer[]>([]);
+  const [blockedKeys, setBlockedKeys] = useState<string[]>(() => contactPolicy.listBlocked());
   const [showVerifiedPeers, setShowVerifiedPeers] = useState(false);
   // Load saved uplink core from localStorage
   useEffect(() => {
@@ -379,7 +381,7 @@ const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="bg-[#080808] border border-current border-opacity-20 p-4">
                   <p className="text-[10px] opacity-50">No verified contacts yet.</p>
                   <p className="text-[9px] opacity-40 mt-2">
-                    Verify peers from chat by tapping <span className="text-amber-300">UNVERIFIED</span> → <span className="text-amber-300">VERIFY</span>.
+                    Verify peers from chat by tapping <span className="text-amber-300">UNKNOWN SENDER</span> → <span className="text-amber-300">VERIFY</span>.
                   </p>
                 </div>
               ) : (
@@ -420,6 +422,24 @@ const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Blocked senders */}
+        {blockedKeys.length > 0 && (
+          <div className="space-y-3 border-t border-current border-opacity-10 pt-10">
+            <h4 className="text-[10px] font-bold uppercase tracking-[0.3em] text-red-500/70">BLOCKED ({blockedKeys.length})</h4>
+            {blockedKeys.map((pk) => (
+              <div key={pk} className="bg-[#080808] border border-red-500/20 p-3 flex items-center justify-between gap-3">
+                <p className="text-[9px] opacity-50 break-all min-w-0">{pk}</p>
+                <button
+                  onClick={() => { contactPolicy.unblock(pk); setBlockedKeys(contactPolicy.listBlocked()); }}
+                  className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold shrink-0"
+                >
+                  unblock
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Feature Highlights Section */}
         <div className="space-y-8 py-4 border-t border-current border-opacity-10 pt-10">

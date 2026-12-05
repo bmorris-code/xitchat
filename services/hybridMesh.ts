@@ -1,6 +1,7 @@
 // Hybrid Mesh Service - Bluetooth + WebRTC + Broadcast + WiFi P2P + Nostr
 // Automatically chooses best available P2P method and combines them
 
+import { contactPolicy } from './contactPolicy';
 import { workingBluetoothMesh, WorkingMeshNode } from './workingBluetoothMesh';
 import { wifiP2P, WiFiPeer } from './wifiP2P';
 import { nostrService, NostrPeer } from './nostrService';
@@ -1197,6 +1198,10 @@ class HybridMeshService {
     rawContent: string,
     ctx: { direct: boolean; eventId?: string; createdAt?: number; hops?: number }
   ) {
+    // Blocked keys are dropped here, before any request (chat, payment,
+    // trade, AI) is acted on. Relaying of sealed frames is unaffected.
+    if (contactPolicy.isBlocked(senderPubkey)) return;
+
     let content: any = rawContent;
     // The signed event / rumor id is the fallback message id, so a payload
     // without its own messageId is still deduplicated by the UI.
@@ -1250,6 +1255,9 @@ class HybridMeshService {
           // accepted point-to-point (gift-wrapped), never from public broadcasts.
           const PRIVATE_ONLY = ['ai_request', 'ai_response', 'payment_request', 'payment_response', 'trade_request', 'trade_response', 'ack'];
           if (typeof inner.type === 'string' && PRIVATE_ONLY.includes(inner.type) && !ctx.direct) return;
+          // Requests that spend money, trade items or use AI credits are only
+          // taken from contacts or accepted senders, never from strangers.
+          if (['ai_request', 'payment_request', 'trade_request'].includes(inner.type) && !contactPolicy.isAllowed(senderPubkey)) return;
           // Old requests re-delivered by relays or carriers are not acted on again.
           if (typeof inner.type === 'string' && PRIVATE_ONLY.includes(inner.type) && inner.type !== 'ack' &&
               typeof ctx.createdAt === 'number' && Math.floor(Date.now() / 1000) - ctx.createdAt > this.CONTROL_MAX_AGE_SEC) return;
