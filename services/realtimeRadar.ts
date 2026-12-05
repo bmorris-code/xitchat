@@ -4,7 +4,11 @@
 import { presenceBeacon, PresenceBeaconPeer } from './presenceBeacon';
 import { smartRouter } from './smartRouter';
 import { mobileLifecycle } from './mobileLifecycle';
-import { nostrService } from './nostrService';
+import { nostrService, PresenceSighting, PRESENCE_MAX_AGE_MS } from './nostrService';
+import { contactPolicy } from './contactPolicy';
+import { distanceBucket, sharedPrefixLength } from './geo';
+
+const isPubkeyHex = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v);
 
 export interface RadarPeer {
   id: string;
@@ -24,6 +28,10 @@ export interface RadarPeer {
   distance?: number;
   transportPriority?: string[];
   confidence?: number;
+  /** Human distance from my coarse area, e.g. "within ~5 km", "~60 km". */
+  distanceLabel?: string;
+  /** Shared geohash prefix length with my area (higher = closer). */
+  proximity?: number;
 }
 
 export interface GeohashZone {
@@ -53,10 +61,7 @@ class RealtimeRadarService {
   constructor() {
     this.myId = this.generatePeerId();
     this.loadUserInfo();
-    this.setupPresenceIntegration();
-    this.setupLifecycleIntegration();
     this.myCurrentLocation = null;
-    this.startTtlCleanup();
   }
 
   // ── FIX #6: implement handleMeshLocationUpdate instead of leaving it as `any` ──
@@ -77,6 +82,8 @@ class RealtimeRadarService {
   }
 
   private setupPresenceIntegration(): void {
+    this.serviceUnsubs.forEach(u => { try { u(); } catch {} });
+    this.serviceUnsubs = [];
     // ── FIX #5: store unsub so we can clean up in destroy() ──
     this.serviceUnsubs.push(
       presenceBeacon.subscribe('peersUpdated', (peers: PresenceBeaconPeer[]) => {
@@ -91,6 +98,37 @@ class RealtimeRadarService {
         this.handleNostrPresenceEvent(presenceData);
       })
     );
+    // Recompute distance labels when my own area changes; drop peers I block.
+    this.serviceUnsubs.push(presenceBeacon.subscribe('geohashChanged', () => this.refreshDistances()));
+    const onPolicy = () => this.dropBlocked();
+    window.addEventListener('contactPolicyChanged', onPolicy);
+    this.serviceUnsubs.push(() => window.removeEventListener('contactPolicyChanged', onPolicy));
+  }
+
+  private myGeohash(): string {
+    return presenceBeacon.getCurrentGeohash() || '';
+  }
+
+  private applyDistance(peer: RadarPeer): RadarPeer {
+    const mine = this.myGeohash();
+    const theirs = peer.location?.geohash || '';
+    peer.distanceLabel = distanceBucket(mine, theirs);
+    peer.proximity = mine && theirs ? sharedPrefixLength(mine, theirs) : 0;
+    return peer;
+  }
+
+  private refreshDistances(): void {
+    this.peers.forEach(p => this.applyDistance(p));
+    this.notifyListeners('peersUpdated', Array.from(this.peers.values()));
+  }
+
+  private dropBlocked(): void {
+    let changed = false;
+    this.peers.forEach((_p, pk) => { if (contactPolicy.isBlocked(pk)) { this.peers.delete(pk); changed = true; } });
+    if (changed) {
+      this.updateGeohashZones();
+      this.notifyListeners('peersUpdated', Array.from(this.peers.values()));
+    }
   }
 
   private setupLifecycleIntegration(): void {
@@ -103,30 +141,46 @@ class RealtimeRadarService {
     );
   }
 
-  private handleNostrPresenceEvent(presenceData: any): void {
+  /** Verified Nostr presence (see nostrService.handlePresenceEvent). */
+  private handleNostrPresenceEvent(sighting: PresenceSighting): void {
+    if (!sighting || !isPubkeyHex(sighting.pubkey)) return;
+    const pk = sighting.pubkey.toLowerCase();
+    const myPk = presenceBeacon.getMyPresence()?.pubkey?.toLowerCase();
+    if (pk === myPk) return;
 
-    const radarPeer: RadarPeer = {
-      id: presenceData.pubkey,
-      pubkey: presenceData.pubkey,
-      name: this.extractNameFromPubkey(presenceData.pubkey),
-      handle: this.extractHandleFromPubkey(presenceData.pubkey),
-      device: presenceData.device,
-      role: presenceData.role,
-      capabilities: presenceData.caps,
-      lastSeen: presenceData.timestamp,
-      ttl: presenceData.ttl,
+    // Hidden ("show me on radar" off), blocked, or stale: remove.
+    if (sighting.hidden || contactPolicy.isBlocked(pk) || Date.now() - sighting.seenAt > PRESENCE_MAX_AGE_MS) {
+      if (this.peers.delete(pk)) {
+        this.updateGeohashZones();
+        this.notifyListeners('peersUpdated', Array.from(this.peers.values()));
+      }
+      return;
+    }
+
+    const existing = this.peers.get(pk);
+    if (existing && existing.lastSeen > sighting.seenAt) return; // older copy from another relay
+
+    const radarPeer: RadarPeer = this.applyDistance({
+      id: pk,
+      pubkey: pk,
+      name: sighting.handle || this.extractNameFromPubkey(pk),
+      handle: sighting.handle || this.extractHandleFromPubkey(pk),
+      device: 'mobile',
+      role: 'edge',
+      capabilities: sighting.caps,
+      lastSeen: sighting.seenAt,
+      ttl: PRESENCE_MAX_AGE_MS / 1000,
       isOnline: true,
       connectionType: 'nostr',
-      signalStrength: presenceData.signalStrength,
-      location: presenceData.geohash
-        ? { lat: 0, lng: 0, geohash: presenceData.geohash }
-        : undefined
-    };
+      location: sighting.geohash ? { lat: 0, lng: 0, geohash: sighting.geohash } : undefined
+    });
 
-    this.peers.set(presenceData.pubkey, radarPeer);
+    const isNew = !existing;
+    this.peers.set(pk, radarPeer);
     this.updateGeohashZones();
-    // ── FIX #2: always send full peer map ──
     this.notifyListeners('peersUpdated', Array.from(this.peers.values()));
+    // Announce only genuinely nearby arrivals (same ~40 km cell), not the whole region.
+    if (isNew && (radarPeer.proximity || 0) >= 4) this.notifyListeners('peerJoined', radarPeer);
   }
 
   private handlePresencePeersUpdate(presencePeers: PresenceBeaconPeer[]): void {
@@ -135,10 +189,17 @@ class RealtimeRadarService {
 
     presencePeers.forEach(presencePeer => {
       if (myPubkey && presencePeer.pubkey === myPubkey) return;
+      // Only identities (64-hex pubkeys) belong on the radar. Transport ids
+      // (BLE MACs, broadcast-…) and blocked keys are not shown.
+      if (!isPubkeyHex(presencePeer.pubkey) || contactPolicy.isBlocked(presencePeer.pubkey)) return;
 
       const isVisible = now - presencePeer.lastSeen < presencePeer.ttl * 1000;
       if (!isVisible) {
-        this.peers.delete(presencePeer.pubkey);
+        const prev = this.peers.get(presencePeer.pubkey);
+        // A stale local beacon must not remove a peer still fresh via Nostr.
+        if (!(prev && prev.connectionType === 'nostr' && now - prev.lastSeen < PRESENCE_MAX_AGE_MS)) {
+          this.peers.delete(presencePeer.pubkey);
+        }
         return;
       }
 
@@ -160,6 +221,12 @@ class RealtimeRadarService {
           : undefined
       };
 
+      // Never let a local beacon entry overwrite fresher Nostr presence data.
+      const prev = this.peers.get(presencePeer.pubkey);
+      if (prev && prev.connectionType === 'nostr' && prev.lastSeen > presencePeer.lastSeen) return;
+      if (prev?.handle && !presencePeer.handle) radarPeer.handle = prev.handle;
+      if (presencePeer.handle) { radarPeer.handle = presencePeer.handle; radarPeer.name = presencePeer.name || presencePeer.handle; }
+      this.applyDistance(radarPeer);
       // ── FIX #3: calculateRoutingInfo re-notifies after async resolution ──
       this.calculateRoutingInfo(radarPeer, presencePeer);
       this.peers.set(presencePeer.pubkey, radarPeer);
@@ -300,7 +367,7 @@ class RealtimeRadarService {
 
   private addOrUpdatePeer(peerData: any, transport: RadarPeer['connectionType']) {
     const id = peerData.pubkey || peerData.id;
-    if (!id) return;
+    if (!isPubkeyHex(id) || contactPolicy.isBlocked(id)) return;
 
     const radarPeer: RadarPeer = {
       id,
@@ -343,6 +410,15 @@ class RealtimeRadarService {
   async initialize(serverUrl?: string): Promise<boolean> {
     try {
       if (this.isInitialized) return true;
+
+      // Subscriptions and timers are (re)created here, not in the constructor,
+      // so destroy() + initialize() (e.g. React StrictMode remount) works.
+      this.setupPresenceIntegration();
+      this.lifecycleUnsubs.forEach(u => { try { u(); } catch {} });
+      this.lifecycleUnsubs = [];
+      this.setupLifecycleIntegration();
+      if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+      this.startTtlCleanup();
 
       await presenceBeacon.initialize();
       await presenceBeacon.start();

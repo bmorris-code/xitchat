@@ -498,8 +498,11 @@ class HybridMeshService {
       if (connectionType === 'broadcast') return;
 
       // Convert hybrid mesh peer to presence beacon format
+      // Radar shows identities only: use the verified pubkey bound to this
+      // link (signed hello). Unbound transport ids are dropped by the radar.
       const presencePeer = {
-        pubkey: peer.id,
+        pubkey: peer.pubkey || peer.id,
+        handle: peer.handle,
         device: 'mobile' as const,
         role: 'edge' as const,
         caps: [...(connectionType === 'bluetooth' ? ['bluetooth'] as const :
@@ -510,7 +513,6 @@ class HybridMeshService {
         lastSeen: peer.lastSeen,
         ttl: 45, // 45 seconds TTL for mobile peers
         signalStrength: peer.signalStrength,
-        geohash: '11001', // Default geohash for testing
         timestamp: Date.now()
       };
 

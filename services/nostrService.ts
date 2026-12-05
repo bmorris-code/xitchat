@@ -35,19 +35,33 @@ export interface NostrMessage {
   sig: string;
 }
 
+/**
+ * What XitChat publishes as presence (kind 30315, d=xitchat-presence).
+ * Deliberately minimal: a display handle, a COARSE area (≤5-char geohash,
+ * ~5 km), transport capabilities and a hidden flag. No name, device, rooms,
+ * precise location or signal data. The author pubkey and time come from the
+ * signed event itself, never from this content.
+ */
 export interface NostrPresenceEvent {
-  pubkey: string;
-  name?: string;
   handle?: string;
-  device: 'mobile' | 'desktop' | 'server';
-  role: 'edge' | 'anchor';
-  caps: string[];
-  rooms: string[];
-  ttl: number;
-  timestamp: number;
   geohash?: string;
-  signalStrength?: number;
+  caps?: string[];
+  hidden?: boolean;
 }
+
+/** A verified presence event as delivered to the app. */
+export interface PresenceSighting {
+  pubkey: string;        // event author (signature-checked)
+  handle?: string;       // self-chosen display handle, sanitised
+  geohash?: string;      // ≤5 chars, base32
+  caps: string[];
+  hidden: boolean;       // the author turned "show me on radar" off
+  seenAt: number;        // ms, from the signed created_at
+}
+
+const PRESENCE_CAPS = new Set(['webrtc', 'nostr', 'bluetooth', 'wifi', 'broadcast']);
+/** Presence older than this is ignored; publishers refresh every 60 s. */
+export const PRESENCE_MAX_AGE_MS = 5 * 60 * 1000;
 
 class NostrService {
   private pool: any = null;
@@ -470,13 +484,38 @@ class NostrService {
     } catch { return false; }
   }
 
+  /** Coarse area (2-char geohash, ~1250 km) the presence subscription watches; '' = worldwide. */
+  private presenceArea = '';
+
+  /**
+   * Watch presence for an area. `geohash` is the caller's own coarse
+   * geohash; we subscribe on its 2-char prefix (neighbouring 3/4/5-char cells
+   * differ more often than people expect, e.g. Johannesburg ke7 vs Pretoria
+   * kek) and let the radar compute the real distance locally.
+   */
+  setPresenceArea(geohash?: string): void {
+    const area = typeof geohash === 'string' ? geohash.toLowerCase().slice(0, 2) : '';
+    const valid = /^[0123456789bcdefghjkmnpqrstuvwxyz]{2}$/.test(area) ? area : '';
+    if (valid === this.presenceArea && this.presenceSubscription) return;
+    this.presenceArea = valid;
+    void this.subscribeToPresenceEvents();
+  }
+
   private async subscribeToPresenceEvents(): Promise<void> {
     if (!this.pool || this.connectedRelays.size === 0) return;
+    if (this.presenceSubscription) {
+      try { this.presenceSubscription.close(); } catch {}
+      this.presenceSubscription = null;
+    }
 
-    // ── FIX #3: store subscription reference ──
+    // nostr-tools 2.x: subscribeMany takes ONE filter.
+    const since = Math.floor((Date.now() - PRESENCE_MAX_AGE_MS * 3) / 1000);
+    const filter: any = { kinds: [this.PRESENCE_KIND], '#d': ['xitchat-presence'], since, limit: 200 };
+    if (this.presenceArea) filter['#g'] = [this.presenceArea];
+
     this.presenceSubscription = this.pool.subscribeMany(
       Array.from(this.connectedRelays),
-      { kinds: [this.PRESENCE_KIND], '#d': ['xitchat-presence'], limit: 10 },
+      filter,
       {
         onevent: (event: any) => this.handlePresenceEvent(event),
         onclose: (reasons: any) => {
@@ -486,32 +525,74 @@ class NostrService {
     );
   }
 
-  private async handlePresenceEvent(event: any): Promise<void> {
-    if (event.pubkey === this.publicKey) return;
+  private handlePresenceEvent(event: any): void {
+    if (!event || event.pubkey === this.publicKey) return;
     try {
-      const data = JSON.parse(event.content);
-      const peer: NostrPeer = {
-        id: event.pubkey,
-        publicKey: event.pubkey,
-        name: data.name,
-        lastSeen: new Date(event.created_at * 1000),
-        isConnected: true
+      // SimplePool verifies signatures already; check again so nothing
+      // unsigned can ever reach the radar if the pool config changes.
+      if (!nostrTools.verifyEvent(event)) return;
+      const seenAt = Number(event.created_at) * 1000;
+      if (!Number.isFinite(seenAt) || Date.now() - seenAt > PRESENCE_MAX_AGE_MS || seenAt - Date.now() > 120_000) return;
+
+      const data = JSON.parse(String(event.content || '{}')) || {};
+      const handleRaw = typeof data.handle === 'string' ? data.handle : '';
+      const handle = handleRaw.replace(/[^\w.@-]/g, '').slice(0, 32) || undefined;
+      const geoRaw = typeof data.geohash === 'string' ? data.geohash.toLowerCase().slice(0, 5) : '';
+      const geohash = /^[0123456789bcdefghjkmnpqrstuvwxyz]+$/.test(geoRaw) ? geoRaw : undefined;
+      const caps = Array.isArray(data.caps) ? data.caps.filter((c: any) => PRESENCE_CAPS.has(c)) : [];
+      const sighting: PresenceSighting = {
+        pubkey: event.pubkey,
+        handle: handle ? (handle.startsWith('@') ? handle : `@${handle}`) : undefined,
+        geohash,
+        caps,
+        hidden: data.hidden === true,
+        seenAt
       };
-      this.peers.set(event.pubkey, peer);
-      this.emit('peerUpdated', peer);
-      this.emit('presenceEvent', { ...data, pubkey: event.pubkey, lastSeen: peer.lastSeen });
+
+      if (!sighting.hidden) {
+        const peer: NostrPeer = {
+          id: event.pubkey,
+          publicKey: event.pubkey,
+          name: sighting.handle,
+          lastSeen: new Date(seenAt),
+          isConnected: true
+        };
+        this.peers.set(event.pubkey, peer);
+        this.emit('peerUpdated', peer);
+      } else {
+        this.peers.delete(event.pubkey);
+      }
+      this.emit('presenceEvent', sighting);
     } catch {}
   }
 
+  /**
+   * Publish (replace) this user's presence. Tags carry the coarse area as
+   * 'g' prefixes so others can filter by region without downloading the world.
+   */
   async publishPresenceEvent(presenceData: NostrPresenceEvent): Promise<boolean> {
     try {
-      if (!this.privateKeyBytes || !this.pool) return false;
+      if (!this.privateKeyBytes || !this.pool || this.connectedRelays.size === 0) return false;
+      const geo = typeof presenceData.geohash === 'string'
+        ? presenceData.geohash.toLowerCase().slice(0, 5).replace(/[^0123456789bcdefghjkmnpqrstuvwxyz]/g, '')
+        : '';
+      const content: NostrPresenceEvent = presenceData.hidden
+        ? { hidden: true }
+        : {
+            handle: presenceData.handle,
+            geohash: geo || undefined,
+            caps: (presenceData.caps || []).filter(c => PRESENCE_CAPS.has(c))
+          };
+      const tags: string[][] = [['d', 'xitchat-presence'], ['t', 'xitchat']];
+      if (!presenceData.hidden) {
+        for (let i = 2; i <= geo.length; i++) tags.push(['g', geo.slice(0, i)]);
+      }
       const event = nostrTools.finalizeEvent(
         {
           kind: this.PRESENCE_KIND,
           created_at: Math.floor(Date.now() / 1000),
-          tags: [['d', 'xitchat-presence']],
-          content: JSON.stringify(presenceData)
+          tags,
+          content: JSON.stringify(content)
         },
         this.privateKeyBytes
       );
