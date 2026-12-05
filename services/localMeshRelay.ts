@@ -42,7 +42,12 @@ class LocalMeshRelayService {
       return this.connectTo(targetUrl);
     }
 
-    // Auto-discover: probe common localhost ports
+    // Auto-discover only where it can work: native apps and local dev pages.
+    // A page served over https cannot open ws:// sockets (mixed content), and
+    // probing private addresses from a public site is noise at best.
+    const isNative = !!(window as any).Capacitor?.isNativePlatform?.();
+    const isLocalPage = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    if (!isNative && !isLocalPage) return false;
     return this.autoDiscover();
   }
 
@@ -74,7 +79,7 @@ class LocalMeshRelayService {
     if (isNativeAndroid) {
       // When connected via USB with `adb reverse tcp:4200 tcp:4200`, localhost works.
       // Also try 10.0.2.2 (Android emulator host) and common LAN gateways.
-      const androidHosts = ['10.0.2.2', '192.168.1.1', '192.168.0.1', '192.168.18.3'];
+      const androidHosts = ['10.0.2.2', '192.168.1.1', '192.168.0.1'];
       for (const host of androidHosts) {
         for (const port of this.AUTO_DISCOVER_PORTS) {
           const url = `ws://${host}:${port}`;

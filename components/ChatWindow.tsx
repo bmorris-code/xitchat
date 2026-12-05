@@ -34,6 +34,9 @@ interface ChatWindowProps {
   onClearChatHistory?: (chatId: string) => void;
   className?: string;
   nostrRecipient?: string;
+  onAcceptRequest?: (chatId: string) => void;
+  onBlockSender?: (chatId: string) => void;
+  onReportSender?: (chatId: string) => void;
 }
 
 const ChatWindow: React.FC<ChatWindowProps> = ({
@@ -49,7 +52,10 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
   onClose,
   onClearChatHistory,
   className = "",
-  nostrRecipient
+  nostrRecipient,
+  onAcceptRequest,
+  onBlockSender,
+  onReportSender
 }) => {
   const [chatMessages, setChatMessages] = useState<GeohashMessage[]>([]);
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
@@ -287,6 +293,37 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
         isPeerTyping={chat.isTyping}
       />
 
+      {chat.isRequest ? (
+        <div className="border-t border-amber-500/40 bg-amber-500/5 p-4 space-y-3 font-mono">
+          <p className="text-[11px] font-bold uppercase tracking-widest text-amber-300">
+            message request: unknown sender
+          </p>
+          <p className="text-[11px] text-white/70 leading-relaxed">
+            You haven't added this person. They can't see that you read this. Links are disabled and images are
+            hidden. Be careful with urgent messages or links: they're a common scam.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() => onAcceptRequest?.(chat.id)}
+              className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold"
+            >
+              accept
+            </button>
+            <button
+              onClick={() => { if (confirm('Block this sender? You will not receive anything from them again.')) onBlockSender?.(chat.id); }}
+              className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold text-red-400 border-red-500/50"
+            >
+              block
+            </button>
+            <button
+              onClick={() => { if (confirm('Report and block this sender?')) onReportSender?.(chat.id); }}
+              className="terminal-btn px-3 py-2 text-[10px] uppercase font-bold text-red-400 border-red-500/50"
+            >
+              report
+            </button>
+          </div>
+        </div>
+      ) : (
       <ChatInput
         onSendMessage={handleSendMessage}
         replyingTo={replyingTo}
@@ -304,6 +341,7 @@ const ChatWindow: React.FC<ChatWindowProps> = ({
         handleFileChange={handleFileChange}
         emojis={emojis}
       />
+      )}
 
       <MediaGallery
         isOpen={showGallery}

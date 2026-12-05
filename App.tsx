@@ -40,6 +40,7 @@ import { persistChats, loadPersistedChats } from './services/chatPersistence';
 import { defaultRoomsService } from './services/defaultRooms';
 import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/installFlow';
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
+import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
 import GemmaSetupView from './components/GemmaSetupView';
 import {
   GEMMA_MODEL_URL,
@@ -394,13 +395,14 @@ const App: React.FC = () => {
 
           const senderId = message.from || message.senderId;
 
+          // Blocked senders are dropped before anything else: no chat, no ACK,
+          // no typing indicator.
+          if (senderId && senderId !== 'me' && contactPolicy.isBlocked(senderId)) return;
+
           if (message.type === 'typing' && senderId && senderId !== 'me') {
-            setChats(prev => prev.map(c => {
-              const idsMatch = c.participant.id === senderId;
-              const handlesMatch = message.handle && c.participant.handle === message.handle;
-              if (idsMatch || handlesMatch) return { ...c, isTyping: !!message.isTyping };
-              return c;
-            }));
+            setChats(prev => prev.map(c =>
+              c.participant.id === senderId ? { ...c, isTyping: !!message.isTyping } : c
+            ));
             return;
           }
 
@@ -423,7 +425,9 @@ const App: React.FC = () => {
             // let it create or enter a DM conversation.
             if (!message.direct) return;
 
-            if (message.id) {
+            // Delivery receipts only go to contacts and accepted requests, so a
+            // stranger cannot confirm that this account is live.
+            if (message.id && contactPolicy.isAllowed(senderId)) {
               messageACKService.receiveMessage(message.id, senderId, message.content, mapTransportForAck(message.connectionType)).catch(() => {});
             }
 
@@ -468,6 +472,7 @@ const App: React.FC = () => {
                 const meshPeer = hybridMesh.getPeers().find(p => p.id === senderId);
                 const participantId = senderId;
                 const participantHandle =
+                  contactPolicy.contactLabel(senderId) ||
                   message.senderHandle || radarPeer?.handle || meshPeer?.handle ||
                   `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`;
                 const participantName =
@@ -489,7 +494,9 @@ const App: React.FC = () => {
                   },
                   messages: [],
                   lastMessage: '',
-                  unreadCount: 0
+                  unreadCount: 0,
+                  // Strangers go to Message Requests until the user accepts.
+                  isRequest: !contactPolicy.isAllowed(senderId)
                 };
                 nextChats.unshift(newChat);
                 targetIndex = 0;
@@ -506,7 +513,10 @@ const App: React.FC = () => {
                 videoUrl: message.videoUrl,
                 replyTo: message.replyTo,
                 signerPk: message.signerPk || senderId,
-                verified: !!message.verified
+                // "Verified" means a contact the user added, not merely a valid
+                // signature: every accepted message is signed, strangers included.
+                verified: contactPolicy.isKnownContact(senderId),
+                via: message.connectionType
               };
 
               if (targetChat.messages.some(m => m.id === newMessage.id)) return nextChats;
@@ -517,8 +527,9 @@ const App: React.FC = () => {
                 participant: {
                   ...targetChat.participant,
                   id: senderId || targetChat.participant.id,
-                  name: message.senderName || targetChat.participant.name,
-                  handle: message.senderHandle || targetChat.participant.handle
+                  // A saved contact name wins over the handle the sender claims.
+                  name: contactPolicy.contactLabel(senderId) || message.senderName || targetChat.participant.name,
+                  handle: contactPolicy.contactLabel(senderId) || message.senderHandle || targetChat.participant.handle
                 },
                 messages: [...targetChat.messages, newMessage],
                 lastMessage: message.content,
@@ -530,7 +541,9 @@ const App: React.FC = () => {
             });
 
             window.dispatchEvent(new CustomEvent('newTransmission', {
-              detail: { message: `📡 MESSAGE: ${handshakeNode.handle} via ${message.connectionType}`, type: 'message' }
+              detail: contactPolicy.isAllowed(senderId)
+                ? { message: `📡 MESSAGE: ${handshakeNode.handle} via ${message.connectionType}`, type: 'message' }
+                : { message: 'MESSAGE REQUEST: new message from an unknown sender', type: 'system' }
             }));
           }
         }));
@@ -1052,21 +1065,15 @@ const App: React.FC = () => {
 
   const handleOpenChat = (user: User) => {
     setSelectedUser(null);
-    const targetHandle = normalizePeerToken(user.handle);
-    const existingById = chats.find(c => c.participant.id === user.id);
-    const existingByHandle = chats.find(c => normalizePeerToken(c.participant.handle) === targetHandle);
-    const existing = existingById || existingByHandle;
+    // Chats are keyed by the verified identity (pubkey) only. A matching handle
+    // never merges or re-binds a chat: handles are self-chosen display names.
+    const existing = chats.find(c => c.participant.id === user.id);
+    // Opening a conversation yourself means you want to hear back from them.
+    if (/^[0-9a-f]{64}$/i.test(user.id)) contactPolicy.accept(user.id);
 
     if (existing) {
-      if (existing.participant.id !== user.id) {
-        setChats(prev => prev.map(c =>
-          c.id === existing.id
-            ? { ...c, participant: { ...c.participant, id: user.id, name: user.name, handle: user.handle } }
-            : c
-        ));
-      }
       setActiveChatId(existing.id);
-      setChats(prev => prev.map(c => c.id === existing.id ? { ...c, unreadCount: 0 } : c));
+      setChats(prev => prev.map(c => c.id === existing.id ? { ...c, unreadCount: 0, isRequest: false } : c));
     } else {
       const newChat: Chat = {
         id: `chat-${Date.now()}`,
@@ -1081,6 +1088,50 @@ const App: React.FC = () => {
     }
     setView('chats');
   };
+
+  // ── Message requests: accept / block / report ─────────────────────────────
+  const handleAcceptRequest = useCallback((chatId: string) => {
+    setChats(prev => prev.map(c => {
+      if (c.id !== chatId) return c;
+      contactPolicy.accept(c.participant.id);
+      return { ...c, isRequest: false };
+    }));
+  }, []);
+
+  const removeChatAndBlock = useCallback((chatId: string, notice: string) => {
+    setChats(prev => {
+      const target = prev.find(c => c.id === chatId);
+      if (target) contactPolicy.block(target.participant.id);
+      const next = prev.filter(c => c.id !== chatId);
+      persistChats(next);
+      return next;
+    });
+    if (activeChatIdRef.current === chatId) setActiveChatId(null);
+    window.dispatchEvent(new CustomEvent('newTransmission', { detail: { message: notice, type: 'system' } }));
+  }, []);
+
+  const handleBlockSender = useCallback((chatId: string) => {
+    removeChatAndBlock(chatId, 'BLOCKED: you will not receive messages from this sender.');
+  }, [removeChatAndBlock]);
+
+  const handleReportSender = useCallback((chatId: string) => {
+    const target = chats.find(c => c.id === chatId);
+    if (target) {
+      const report = {
+        pubkey: target.participant.id,
+        handle: target.participant.handle,
+        reason: target.isRequest ? 'Unsolicited message request (possible scam/phishing)' : 'Reported by user',
+        reportedAt: Date.now(),
+        messages: target.messages
+          .filter(m => m.senderId !== 'me')
+          .map(m => ({ id: m.id, text: m.text || '', timestamp: m.timestamp }))
+      };
+      contactPolicy.saveReport(report);
+      // Hand the report to the user's mail app; nothing is sent automatically.
+      try { window.open(contactPolicy.reportMailto(report), '_blank'); } catch { /* no mail handler */ }
+    }
+    removeChatAndBlock(chatId, `REPORTED: sender blocked. Report saved; send it to ${SAFETY_EMAIL} if your mail app did not open.`);
+  }, [chats, removeChatAndBlock]);
 
   const handleChatSelect = useCallback((chatId: string | null) => {
     setActiveChatId(chatId);
@@ -1705,6 +1756,9 @@ const App: React.FC = () => {
                 onClearChatHistory={handleClearChatHistory}
                 onClose={isMobile ? () => handleChatSelect(null) : undefined}
                 className={isMobile ? 'flex-1' : ''}
+                onAcceptRequest={handleAcceptRequest}
+                onBlockSender={handleBlockSender}
+                onReportSender={handleReportSender}
                 nostrRecipient={activeChat?.participant.id || undefined /* resolved to a verified pubkey in hybridMesh; non-pubkey ids (bots) send nothing */}
               />
             )}
@@ -1723,6 +1777,13 @@ const App: React.FC = () => {
             onWipe={handleWipeNode} onSOS={triggerSOS} onClose={() => setView('chats')}
             onUplinkCoreChange={handleUplinkCoreChange}
             installPrompt={installPrompt} isInstalled={isInstalled} onInstallApp={handleInstallApp}
+            onMessagePeer={(peer) => handleOpenChat({
+              id: peer.pubkey,
+              name: peer.label || `Peer ${peer.pubkey.slice(0, 8)}`,
+              handle: peer.label?.startsWith('@') ? peer.label : `@${peer.pubkey.slice(0, 8)}`,
+              avatar: '/icon-192.png',
+              status: 'Online'
+            })}
           />
         )}
 
