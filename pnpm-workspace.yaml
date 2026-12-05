@@ -1,6 +1,5 @@
 overrides:
   serialize-javascript: ^7.0.5
-  brace-expansion: ^2.0.3
 
 allowBuilds:
   '@google/genai': true
