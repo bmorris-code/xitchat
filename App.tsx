@@ -948,7 +948,16 @@ const App: React.FC = () => {
 
   const checkOnboardingStatus = () => {
     const onboarded = localStorage.getItem('xitchat_onboarded');
-    const savedHandle = localStorage.getItem('xitchat_handle');
+    let savedHandle = localStorage.getItem('xitchat_handle');
+    const needsNamePrompt = !savedHandle || savedHandle === 'symbolic';
+    // Every user used to start as "@symbolic", so everyone on the radar and in
+    // rooms looked identical. Give each a distinct default from their key.
+    if (needsNamePrompt) {
+      const pk = localStorage.getItem('xitchat_pubkey') || '';
+      const suffix = /^[0-9a-f]{64}$/i.test(pk) ? pk.slice(0, 6) : Math.random().toString(36).slice(2, 8);
+      savedHandle = `user${suffix}`;
+      localStorage.setItem('xitchat_handle', savedHandle);
+    }
     const savedAvatar = localStorage.getItem('xitchat_avatar');
     const savedMood = localStorage.getItem('xitchat_mood');
     const savedUplinkCore = localStorage.getItem('xitchat_uplink_core');
@@ -964,7 +973,7 @@ const App: React.FC = () => {
 
     if (!onboarded) {
       setShowOnboarding(true);
-    } else if (!savedHandle || savedHandle === 'symbolic') {
+    } else if (needsNamePrompt) {
       setView('profile');
     } else {
       setView('chats');

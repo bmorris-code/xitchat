@@ -88,8 +88,9 @@ const MapView: React.FC<MapViewProps> = ({ onUserSelect }) => {
       if (!isPubkeyHex(pk) || pk === myPk || contactPolicy.isBlocked(pk)) continue;
       byPk.set(pk, {
         id: pk,
-        handle: p.handle || `@${pk.slice(0, 8)}`,
-        name: p.name || p.handle || pk.slice(0, 8),
+        // A saved contact name wins over the handle someone announces.
+        handle: contactPolicy.contactLabel(pk) || p.handle || `@${pk.slice(0, 8)}`,
+        name: contactPolicy.contactLabel(pk) || p.name || p.handle || pk.slice(0, 8),
         transport: 'nostr',
         isConnected: true,
         lastSeen: p.lastSeen,
