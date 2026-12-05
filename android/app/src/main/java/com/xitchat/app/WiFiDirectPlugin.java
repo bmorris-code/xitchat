@@ -278,8 +278,13 @@ public class WiFiDirectPlugin extends Plugin {
                 return;
             }
 
-            // One retry with a fresh connection if the cached socket turned out to be dead.
-            for (int attempt = 0; attempt < 2; attempt++) {
+            // The call resolves only after the whole frame is written and flushed on a live, non-retired
+            // socket. If the socket was retired by the glare tie-break, the frame is re-sent on the
+            // surviving connection (it was never written to the retired one). A dead socket gets one
+            // retry on a fresh connection.
+            int failures = 0;
+            IOException lastError = null;
+            for (int attempt = 0; attempt < 4 && failures < 2; attempt++) {
                 PeerConnection conn = null;
                 try {
                     conn = getOrOpenConnection(resolvedTarget);
@@ -288,33 +293,44 @@ public class WiFiDirectPlugin extends Plugin {
                     ret.put("success", true);
                     call.resolve(ret);
                     return;
+                } catch (ConnectionRetiredException e) {
+                    lastError = e; // requeue on the surviving connection; never close a retired socket abruptly
                 } catch (IOException e) {
+                    lastError = e;
+                    failures++;
                     if (conn != null) conn.close();
-                    if (attempt == 1) {
-                        Log.e(TAG, "Failed to send " + body.length + " bytes to " + resolvedTarget, e);
-                        call.reject("Failed to send message: " + e.getMessage());
-                    }
                 }
             }
+            Log.e(TAG, "Failed to send " + body.length + " bytes to " + resolvedTarget
+                + (lastError != null ? ": " + lastError.getMessage() : ""));
+            call.reject("Failed to send message: " + (lastError != null ? lastError.getMessage() : "unknown error"));
         }).start();
     }
 
     private PeerConnection getOrOpenConnection(String address) throws IOException {
         PeerConnection existing = connections.get(address);
-        if (existing != null && existing.isOpen()) return existing;
+        if (existing != null && existing.isUsable()) return existing;
 
         if (connectionCount.get() >= MAX_CONNECTIONS) {
             throw new IOException("Too many open connections");
         }
         Socket socket = new Socket();
         socket.connect(new InetSocketAddress(address, SERVER_PORT), CONNECT_TIMEOUT_MS);
-        PeerConnection conn = registerConnection(address, socket);
+        PeerConnection conn = registerConnection(address, socket, true);
         if (conn == null) throw new IOException("Too many open connections");
         return conn;
     }
 
-    /** Registers a socket (inbound or outbound) and starts its reader. Returns null if over the cap. */
-    private PeerConnection registerConnection(String address, Socket socket) {
+    /**
+     * Registers a socket (inbound or outbound), starts its reader, and returns the connection that
+     * should carry sends to this address. Returns null if over the cap.
+     *
+     * Glare: if both phones connect to each other at once, there are two sockets for one peer. Both
+     * sides keep the same one: the socket opened by the phone with the lower IP address. The other is
+     * retired gracefully (output shut down after a flush, reader kept running until the peer's EOF),
+     * so frames already written on it are still delivered and nothing is cut off by a reset.
+     */
+    private PeerConnection registerConnection(String address, Socket socket, boolean outbound) {
         if (connectionCount.incrementAndGet() > MAX_CONNECTIONS) {
             connectionCount.decrementAndGet();
             try { socket.close(); } catch (IOException ignored) {}
@@ -323,16 +339,63 @@ public class WiFiDirectPlugin extends Plugin {
         }
         PeerConnection conn;
         try {
-            conn = new PeerConnection(address, socket);
+            conn = new PeerConnection(address, socket, outbound);
         } catch (IOException e) {
             connectionCount.decrementAndGet();
             try { socket.close(); } catch (IOException ignored) {}
             return null;
         }
-        PeerConnection previous = connections.put(address, conn);
-        if (previous != null && previous != conn) previous.close();
+
+        PeerConnection keep;
+        PeerConnection retire = null;
+        synchronized (connections) {
+            PeerConnection existing = connections.get(address);
+            if (existing != null && existing.isUsable() && existing.outbound != conn.outbound
+                    && !conn.preferredOver(existing)) {
+                keep = existing;      // glare: the existing socket wins on both phones
+                retire = conn;
+            } else {
+                connections.put(address, conn);
+                keep = conn;          // new socket wins (glare tie-break, or it replaces a stale one)
+                if (existing != null && existing != conn) retire = existing;
+            }
+        }
         conn.startReader();
-        return conn;
+        if (retire != null) {
+            Log.d(TAG, "Retiring duplicate connection to " + address + " (outbound=" + retire.outbound + ")");
+            retire.retire();
+        }
+        return keep;
+    }
+
+    /** Thrown when a send hits a connection retired by the glare tie-break; the caller re-sends elsewhere. */
+    private static final class ConnectionRetiredException extends IOException {
+        ConnectionRetiredException(String address) { super("Connection to " + address + " was retired"); }
+    }
+
+    /** IPv4 as an unsigned number for ordering; -1 if not dotted IPv4. */
+    private static long ipv4ToLong(String ip) {
+        if (ip == null) return -1;
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return -1;
+        long v = 0;
+        try {
+            for (String part : parts) {
+                int octet = Integer.parseInt(part);
+                if (octet < 0 || octet > 255) return -1;
+                v = (v << 8) | octet;
+            }
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+        return v;
+    }
+
+    /** Deterministic order both phones agree on: numeric IPv4 when possible, else string order. */
+    private static int compareAddresses(String a, String b) {
+        long la = ipv4ToLong(a), lb = ipv4ToLong(b);
+        if (la >= 0 && lb >= 0) return Long.compare(la, lb);
+        return String.valueOf(a).compareTo(String.valueOf(b));
     }
 
     /**
@@ -346,11 +409,19 @@ public class WiFiDirectPlugin extends Plugin {
         final Socket socket;
         final DataInputStream in;
         final DataOutputStream out;
+        final boolean outbound;          // true if this phone opened the socket
+        final String initiatorAddress;   // IP of the phone that opened it
+        final String responderAddress;   // IP of the phone that accepted it
         private volatile boolean closed = false;
+        private volatile boolean retired = false;
 
-        PeerConnection(String address, Socket socket) throws IOException {
+        PeerConnection(String address, Socket socket, boolean outbound) throws IOException {
             this.address = address;
             this.socket = socket;
+            this.outbound = outbound;
+            String local = socket.getLocalAddress() != null ? socket.getLocalAddress().getHostAddress() : "";
+            this.initiatorAddress = outbound ? local : address;
+            this.responderAddress = outbound ? address : local;
             socket.setSoTimeout(IDLE_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
             socket.setKeepAlive(true);
@@ -362,11 +433,42 @@ public class WiFiDirectPlugin extends Plugin {
             return !closed && socket.isConnected() && !socket.isClosed();
         }
 
+        /** Open and not retired: may carry new sends. */
+        boolean isUsable() {
+            return isOpen() && !retired;
+        }
+
+        /** True if this socket wins the glare tie-break: it was opened by the lower-addressed phone. */
+        boolean preferredOver(PeerConnection other) {
+            return compareAddresses(initiatorAddress, responderAddress) < 0
+                && compareAddresses(other.initiatorAddress, other.responderAddress) > 0;
+        }
+
         void send(byte[] body) throws IOException {
             synchronized (out) {
+                if (retired) throw new ConnectionRetiredException(address);
+                if (closed) throw new IOException("Connection to " + address + " is closed");
                 out.writeInt(body.length);
                 out.write(body);
                 out.flush();
+            }
+        }
+
+        /**
+         * Stops new sends and half-closes: everything already written is flushed and followed by a FIN,
+         * and the reader keeps draining until the peer's EOF, then the socket closes normally.
+         */
+        void retire() {
+            synchronized (out) {
+                if (retired || closed) return;
+                retired = true;
+                try {
+                    out.flush();
+                    socket.shutdownOutput();
+                    socket.setSoTimeout(30_000); // don't linger if the peer never closes its side
+                } catch (IOException e) {
+                    Log.d(TAG, "Retire of " + address + " failed: " + e.getMessage());
+                }
             }
         }
 
@@ -482,7 +584,7 @@ public class WiFiDirectPlugin extends Plugin {
         }
         lastClientAddress = address;
         // Reader thread is started by registerConnection; it enforces length, count and idle limits.
-        registerConnection(address, client);
+        registerConnection(address, client, false);
     }
 
     private boolean checkPermissions() {
