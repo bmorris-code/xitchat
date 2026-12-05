@@ -212,7 +212,7 @@ jobs:
           VITE_API_BASE_URL: ''
 
       - name: Copy Capacitor assets to Android
-        run: pnpm dlx @capacitor/cli@6.2.1 sync android
+        run: pnpm --package=@capacitor/cli@6.2.1 dlx cap sync android
 
       - uses: actions/setup-java@v4
         with:
