@@ -330,8 +330,22 @@ class HybridMeshService {
     } catch (e) { return false; }
   }
 
+  private nostrListenersAttached = false;
+
   private async startNostr(): Promise<boolean> {
+    // Attach listeners once, regardless of whether relays are reachable yet,
+    // so DMs are routed here even when Nostr connects later (e.g. App retry).
+    if (!this.nostrListenersAttached) {
+      this.nostrListenersAttached = true;
+      nostrService.subscribe('initialized', () => { this.activeServices.nostr = true; });
+      nostrService.subscribe('peerUpdated', (peer: NostrPeer) => this.updateSinglePeer(peer, 'nostr'));
+      nostrService.subscribe('messageReceived', (msg: any) => this.handleMessage('nostr', msg));
+      // Signed public mesh events that travelled via relays
+      nostrService.subscribe('meshEvent', (ev: any) =>
+        this.handleMessage('nostr', { from: ev?.pubkey, content: encodeFrame(ev, 0, 1) }));
+    }
     try {
+      if (nostrService.isConnected()) { this.activeServices.nostr = true; return true; }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         console.log('Offline detected: skipping Nostr startup for now');
         return false;
@@ -343,11 +357,6 @@ class HybridMeshService {
       ]);
       if (success) {
         this.activeServices.nostr = true;
-        nostrService.subscribe('peerUpdated', (peer: NostrPeer) => this.updateSinglePeer(peer, 'nostr'));
-        nostrService.subscribe('messageReceived', (msg: any) => this.handleMessage('nostr', msg));
-        // Signed public mesh events that travelled via relays
-        nostrService.subscribe('meshEvent', (ev: any) =>
-          this.handleMessage('nostr', { from: ev?.pubkey, content: encodeFrame(ev, 0, 1) }));
         return true;
       }
       console.log('Nostr startup timed out or unavailable; continuing with local mesh transports');
@@ -940,6 +949,11 @@ class HybridMeshService {
         if (content.startsWith('{')) {
           const inner = this.tryParseJsonWithRecovery(content);
           if (!inner) throw new Error('Invalid inner mesh JSON payload');
+
+          // Requests that act on our behalf or spend resources are only
+          // accepted point-to-point (gift-wrapped), never from public broadcasts.
+          const PRIVATE_ONLY = ['ai_request', 'ai_response', 'payment_request', 'payment_response', 'trade_request', 'trade_response', 'ack'];
+          if (typeof inner.type === 'string' && PRIVATE_ONLY.includes(inner.type) && !ctx.direct) return;
 
           if (inner.type === 'mesh_data') {
             const payload = inner.payload;

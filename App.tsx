@@ -19,7 +19,6 @@ import { mobileLifecycle } from './services/mobileLifecycle';
 import Sidebar from './components/Sidebar';
 import ChatList from './components/ChatList';
 import ChatWindow from './components/ChatWindow';
-import { encryptionService } from './services/encryptionService';
 import MapView from './components/MapView';
 import BuzzView from './components/BuzzView';
 import RoomsView from './components/RoomsView';
@@ -140,7 +139,6 @@ const App: React.FC = () => {
     active: false,
     provider: 'auto'
   });
-  const [myPublicKey, setMyPublicKey] = useState<string | null>(null);
 
   console.log('App state initialized');
 
@@ -172,54 +170,9 @@ const App: React.FC = () => {
     return unsubscribe;
   }, []);
 
-  // E2EE Keys
-  useEffect(() => {
-    const initEncryption = async () => {
-      try {
-        await encryptionService.initializeUser('me');
-        const keyInfo = await encryptionService.generateKeyPair('me');
-        setMyPublicKey(keyInfo.key);
-        console.log('🔐 E2EE Keys generated. Fingerprint:', keyInfo.fingerprint);
-      } catch (error) {
-        console.error('Failed to init E2EE:', error);
-      }
-    };
-    initEncryption();
-  }, []);
-
-  // Broadcast Public Key when mesh is ready
-  useEffect(() => {
-    if (myPublicKey && isRealMode) {
-      const broadcastKey = () => {
-        const myHandle = localStorage.getItem('xitchat_handle') || 'anon';
-        hybridMesh.sendMessage(JSON.stringify({
-          type: 'public_key',
-          payload: { userId: 'me', handle: myHandle, publicKey: myPublicKey }
-        }));
-      };
-      broadcastKey();
-      const interval = setInterval(broadcastKey, 60000);
-      return () => clearInterval(interval);
-    }
-  }, [myPublicKey, isRealMode]);
-
-  // Peer Public Keys
-  useEffect(() => {
-    const handlePublicKey = async (event: any) => {
-      const { userId, publicKey, fromNode, handle } = event.detail;
-      if (userId === 'me') return;
-      try {
-        await encryptionService.importPublicKey(fromNode, publicKey);
-        window.dispatchEvent(new CustomEvent('newTransmission', {
-          detail: { message: `SECURE: Handshake with ${handle} complete. E2EE active.`, type: 'system' }
-        }));
-      } catch (error) {
-        console.error('Failed to import public key:', error);
-      }
-    };
-    window.addEventListener('meshPublicKey', handlePublicKey);
-    return () => window.removeEventListener('meshPublicKey', handlePublicKey);
-  }, []);
+  // Encryption: private messages are NIP-17 gift wraps signed and encrypted
+  // with the single Nostr identity (services/identityService.ts), handled
+  // inside hybridMesh/nostrService. No separate key exchange is needed.
 
   const totalUnread = useMemo(() => chats.reduce((acc, chat) => acc + (chat.unreadCount || 0), 0), [chats]);
 
@@ -466,6 +419,10 @@ const App: React.FC = () => {
               return;
             }
 
+            // Public (non-direct) mesh text is not a private message: never
+            // let it create or enter a DM conversation.
+            if (!message.direct) return;
+
             if (message.id) {
               messageACKService.receiveMessage(message.id, senderId, message.content, mapTransportForAck(message.connectionType)).catch(() => {});
             }
@@ -482,12 +439,9 @@ const App: React.FC = () => {
               connectionType: handshakeType
             });
 
-            const normalizeToken = (value?: string) => (value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-
             setChats(prev => {
               const nextChats = [...prev];
-              const incomingHandle = normalizeToken(message.senderHandle);
-              
+
               // Enhanced chat finding logic - try multiple matching strategies
               let targetIndex = -1;
               
@@ -504,42 +458,15 @@ const App: React.FC = () => {
                 );
               }
 
-              // 3. Try handle match if ID didn't match
-              if (targetIndex === -1 && incomingHandle) {
-                targetIndex = nextChats.findIndex(c => normalizeToken(c.participant.handle) === incomingHandle);
-              }
-              
-              // 4. Try service ID match (for different transport types)
-              if (targetIndex === -1 && message.serviceId) {
-                const serviceToken = normalizeToken(message.serviceId);
-                targetIndex = nextChats.findIndex(c => 
-                  normalizeToken(c.participant.id) === serviceToken ||
-                  normalizeToken(c.participant.handle) === serviceToken
-                );
-              }
-
-              // 5. Try to match with any connected peer by handle
-              if (targetIndex === -1 && incomingHandle) {
-                const connectedPeer = hybridMesh.getPeers().find(p => 
-                  normalizeToken(p.handle) === incomingHandle && p.isConnected
-                );
-                if (connectedPeer) {
-                  targetIndex = nextChats.findIndex(c => 
-                    normalizeToken(c.participant.id) === normalizeToken(connectedPeer.id) ||
-                    normalizeToken(c.participant.handle) === incomingHandle
-                  );
-                }
-              }
+              // Chats are matched ONLY by verified pubkey. Handles are display
+              // names and can be claimed by anyone, so they are never used to
+              // route or merge conversations.
 
               if (targetIndex === -1) {
                 // Create new chat if no existing match found
-                const radarPeer = radarPeersRef.current.find(p =>
-                  p.id === senderId || (incomingHandle && normalizeToken(p.handle) === incomingHandle)
-                );
-                const meshPeer = hybridMesh.getPeers().find(p =>
-                  p.id === senderId || (incomingHandle && normalizeToken(p.handle) === incomingHandle)
-                );
-                const participantId = radarPeer?.id || meshPeer?.id || senderId;
+                const radarPeer = radarPeersRef.current.find(p => p.id === senderId);
+                const meshPeer = hybridMesh.getPeers().find(p => p.id === senderId);
+                const participantId = senderId;
                 const participantHandle =
                   message.senderHandle || radarPeer?.handle || meshPeer?.handle ||
                   `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`;
@@ -575,30 +502,18 @@ const App: React.FC = () => {
                 senderHandle: message.senderHandle || targetChat.participant.handle,
                 text: message.content,
                 timestamp: message.timestamp || Date.now(),
-                encryptedData: message.encryptedData,
-                signerPk: message.pk2 || message.pk,
+                imageUrl: message.imageUrl,
+                videoUrl: message.videoUrl,
+                replyTo: message.replyTo,
+                signerPk: message.signerPk || senderId,
                 verified: !!message.verified
               };
-
-              if (newMessage.encryptedData) {
-                encryptionService.decryptMessage(newMessage.encryptedData, senderId)
-                  .then(decrypted => {
-                    setChats(current => current.map(c => {
-                      if (c.id !== targetChat.id) return c;
-                      return {
-                        ...c,
-                        messages: c.messages.map(m => m.id === newMessage.id ? { ...m, text: decrypted } : m),
-                        lastMessage: c.messages[c.messages.length - 1]?.id === newMessage.id ? decrypted : c.lastMessage
-                      };
-                    }));
-                  })
-                  .catch(err => console.debug('Decryption pending or failed:', err));
-              }
 
               if (targetChat.messages.some(m => m.id === newMessage.id)) return nextChats;
 
               nextChats[targetIndex] = {
                 ...targetChat,
+                isEncrypted: true,
                 participant: {
                   ...targetChat.participant,
                   id: senderId || targetChat.participant.id,
@@ -745,120 +660,9 @@ const App: React.FC = () => {
             try { await defaultRoomsService.initializeDefaultRooms(); } catch {}
           }
 
-          try {
-            const unsubMsg = nostrService.subscribe('messageReceived', (message) => {
-              let normalizedContent = typeof message.content === 'string' ? message.content : '';
-              const trimmed = normalizedContent.trim();
-              let nostrSenderHandle: string | undefined;
-
-              // Room channel messages — handled exclusively by geohashChannels service
-              if (trimmed.startsWith('[GEOHASH:')) return;
-
-              if (trimmed.startsWith('{')) {
-                try {
-                  const outer = JSON.parse(trimmed);
-                  if (outer?.type === 'ack' && outer?.messageId) {
-                    messageACKService.markMessageDelivered(outer.messageId, message.from, 'nostr');
-                    return;
-                  }
-                  // Preserve senderHandle from hybridMesh JSON envelope
-                  if (typeof outer?.senderHandle === 'string') nostrSenderHandle = outer.senderHandle;
-                  if (typeof outer?.content === 'string') {
-                    normalizedContent = outer.content;
-                  } else if (outer && (outer.timestamp !== undefined || outer.messageId !== undefined || outer.sig !== undefined || outer.pk !== undefined)) {
-                    return;
-                  } else if (typeof outer?.text === 'string') {
-                    normalizedContent = outer.text;
-                  } else if (typeof outer?.type === 'string') {
-                    return;
-                  }
-                } catch {}
-              }
-
-              if (isSystemMessage(normalizedContent)) return;
-
-              const nested = normalizedContent.trim();
-              if (nested.startsWith('{')) {
-                try {
-                  const inner = JSON.parse(nested);
-                  if (inner?.type === 'ack' && inner?.messageId) {
-                    messageACKService.markMessageDelivered(inner.messageId, message.from, 'nostr');
-                    return;
-                  }
-                  if (inner?.type === 'chat_message') {
-                    const text = (typeof inner.data === 'string' && inner.data) || (typeof inner.data?.text === 'string' && inner.data.text) || '';
-                    if (!text) return;
-                    normalizedContent = text;
-                  } else if (typeof inner?.type === 'string' || (!inner?.content && !inner?.text && !inner?.data)) {
-                    return;
-                  }
-                } catch {}
-              }
-
-              if (!normalizedContent) return;
-              if (message.id && message.from) {
-                messageACKService.receiveMessage(message.id, message.from, normalizedContent, 'nostr').catch(() => {});
-              }
-
-              setChats(prev => {
-                // Enhanced matching: try nostr-prefixed, raw pubkey, node-prefixed, and handle match
-                const senderPubkey = message.from;
-                const resolvedHandle = nostrSenderHandle || `@${senderPubkey.substring(0, 8)}`;
-                const nostrChat = prev.find(c =>
-                  c.participant.id === `nostr-${senderPubkey}` ||
-                  c.participant.id === senderPubkey ||
-                  c.participant.id === `node-${senderPubkey}` ||
-                  c.participant.id.replace('nostr-', '') === senderPubkey ||
-                  c.participant.id.replace('node-', '') === senderPubkey
-                );
-                const newMessage: Message = {
-                  id: message.id,
-                  senderId: message.from,
-                  text: normalizedContent,
-                  timestamp: message.timestamp instanceof Date ? message.timestamp.getTime() : Date.now(),
-                  senderHandle: resolvedHandle
-                };
-                const isDMActive = activeChatIdRef.current === nostrChat?.id;
-                if (!isDMActive) {
-                  window.dispatchEvent(new CustomEvent('newTransmission', {
-                    detail: {
-                      message: `DM from ${resolvedHandle}: ${normalizedContent.substring(0, 60)}`,
-                      type: 'chat'
-                    }
-                  }));
-                }
-                if (!nostrChat) {
-                  // Auto-create chat when DM arrives from unknown sender
-                  const handle = resolvedHandle;
-                  const newChat: Chat = {
-                    id: `chat-${Date.now()}`,
-                    type: 'private',
-                    participant: {
-                      id: `nostr-${message.from}`,
-                      name: handle,
-                      handle,
-                      avatar: '',
-                      status: 'Online',
-                      mood: ''
-                    },
-                    lastMessage: normalizedContent,
-                    unreadCount: 1,
-                    messages: [newMessage],
-                    isEncrypted: false
-                  };
-                  return [newChat, ...prev];
-                }
-                return prev.map(c =>
-                  c.id === nostrChat.id
-                    ? { ...c, messages: [...c.messages, newMessage], lastMessage: normalizedContent, unreadCount: (c.unreadCount || 0) + 1 }
-                    : c
-                );
-              });
-            });
-            if (unsubMsg) cleanupFuncs.push(unsubMsg);
-          } catch (error) {
-            console.debug('Failed to subscribe to Nostr messageReceived:', error);
-          }
+          // Nostr DMs (NIP-17 gift wraps) are opened and routed by hybridMesh,
+          // which is the single entry point for private messages on every
+          // transport — see the hybridMesh 'messageReceived' handler above.
 
           try {
             const unsubPeer = nostrService.subscribe('peerUpdated', (peer: NostrPeer) => {
@@ -1321,19 +1125,6 @@ const App: React.FC = () => {
     if (isLocalXitBotChat) {
       setMessageDeliveryState(newMessage.id, 'delivered', 'ai_local');
     } else {
-      if (options?.nostrRecipient && nostrConnected) {
-        try {
-          messageACKService.trackOutgoingMessage(newMessage.id, options.nostrRecipient, text, 'nostr', true);
-          const success = await nostrService.sendDirectMessage(options.nostrRecipient, text);
-          if (success) {
-            messageACKService.markMessageDelivered(newMessage.id, options.nostrRecipient, 'nostr');
-            setMessageDeliveryState(newMessage.id, 'delivered', 'nostr');
-          }
-        } catch (error) {
-          console.error('❌ Failed to send Nostr message:', error);
-        }
-      }
-
       // Route to geohashChannels for any room chat (type='room' OR participant.id starts with 'room-')
       const isRoomChat = currentChat?.type === 'room' || currentChat?.participant?.id?.startsWith('room-');
       if (isRoomChat && !options?.imageUrl && !options?.videoUrl) {
@@ -1368,66 +1159,35 @@ const App: React.FC = () => {
         }
       } else {
         try {
-          let meshTargetId = currentChat?.participant?.id;
-          const activePeers = hybridMesh.getPeers().filter(peer => peer.isConnected);
-          const participantHandle = normalizePeerToken(currentChat?.participant?.handle);
-
-          // Enhanced peer matching logic
-          if (participantHandle && activePeers.length > 0) {
-            // First try to find peer by exact handle match
-            let livePeerByHandle = activePeers.find(peer => normalizePeerToken(peer.handle) === participantHandle);
-            
-            // If not found, try by ID variations
-            if (!livePeerByHandle && meshTargetId) {
-              const targetToken = normalizePeerToken(meshTargetId);
-              livePeerByHandle = activePeers.find(p => 
-                normalizePeerToken(p.id) === targetToken || 
-                normalizePeerToken(p.serviceId) === targetToken
-              );
-            }
-
-            // If we found a live peer, update the target
-            if (livePeerByHandle && (!meshTargetId || meshTargetId !== livePeerByHandle.id)) {
-              meshTargetId = livePeerByHandle.id;
-              setChats(prev => prev.map(c =>
-                c.id === activeChatId
-                  ? { ...c, participant: { ...c.participant, id: livePeerByHandle.id, name: livePeerByHandle.name || c.participant.name, handle: livePeerByHandle.handle || c.participant.handle } }
-                  : c
-              ));
-            }
-          }
-
-          // Clean up ID prefixes for different transport types
-          if (meshTargetId) {
-            if (meshTargetId.startsWith('nostr-')) {
-              const nostrPeerId = meshTargetId.replace('nostr-', '');
-              const nostrPeer = nostrPeers.find(p => p.id === nostrPeerId);
-              meshTargetId = nostrPeer?.publicKey || nostrPeerId;
-            } else if (meshTargetId.startsWith('node-')) {
-              meshTargetId = meshTargetId.replace('node-', '');
-            }
+          // Route strictly by the contact's verified pubkey (never by handle).
+          const meshTargetId =
+            hybridMesh.resolvePubkey(currentChat?.participant?.id) ||
+            hybridMesh.resolvePubkey(options?.nostrRecipient) ||
+            undefined;
+          if (!meshTargetId) {
+            setMessageDeliveryState(newMessage.id, 'failed', 'unverified_peer');
+            window.dispatchEvent(new CustomEvent('newTransmission', {
+              detail: { message: 'Cannot send privately yet: this contact has not identified itself. Ask them to open XitChat nearby or share their QR invite.', type: 'system' }
+            }));
+            return;
           }
 
           if (meshTargetId) messageACKService.trackOutgoingMessage(newMessage.id, meshTargetId, text, 'relay', true);
 
-          await hybridMesh.sendMessage(text, meshTargetId, options?.encryptedData, newMessage.id);
-          setMessageDeliveryState(newMessage.id, 'delivered', 'mesh');
-          if (meshTargetId) messageACKService.markMessageDelivered(newMessage.id, meshTargetId, 'relay');
+          const sent = await hybridMesh.sendMessage(text, meshTargetId, undefined, newMessage.id, {
+            imageUrl: options?.imageUrl,
+            videoUrl: options?.videoUrl,
+            replyTo: options?.replyTo
+          });
+          setMessageDeliveryState(newMessage.id, sent ? 'delivered' : 'failed', sent ? 'mesh' : 'no_route');
+          if (sent) messageACKService.markMessageDelivered(newMessage.id, meshTargetId, 'relay');
         } catch (error) {
           console.error('❌ Failed to send via hybrid mesh:', error);
           setMessageDeliveryState(newMessage.id, 'failed', 'exception');
         }
       }
 
-      const compactMessage = {
-        id: newMessage.id, senderId: newMessage.senderId, senderHandle: newMessage.senderHandle,
-        text: newMessage.text, timestamp: newMessage.timestamp, replyTo: newMessage.replyTo,
-        imageUrl: newMessage.imageUrl, videoUrl: newMessage.videoUrl
-      };
-      const compactParticipant = currentChat?.participant
-        ? { id: currentChat.participant.id, name: currentChat.participant.name, handle: currentChat.participant.handle }
-        : undefined;
-      await meshDataSync.syncChatMessage({ chatId: activeChatId, message: compactMessage, participant: compactParticipant });
+      // Private messages are NOT synced through meshDataSync (that broadcast them to every peer).
     }
 
     if (isLocalXitBotChat) {
