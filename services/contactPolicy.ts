@@ -1,7 +1,7 @@
 // Contact policy: who may reach the inbox, who is blocked, and saved reports.
 //
-// - A sender is a "known contact" only if the user added them (invite link,
-//   safety-number check) — i.e. they are in trustStore. A valid signature only
+// - A sender is a "known contact" if the user added them (invite link) or
+//   verified them (safety-number check). Only the latter is "verified". A valid signature only
 //   proves which key sent a message, not that the sender is trustworthy.
 // - Messages from anyone else land in Message Requests, with links defanged
 //   and media hidden until the user accepts.
@@ -11,7 +11,16 @@
 const BLOCKED_KEY = 'xitchat_blocked_v1';
 const ACCEPTED_KEY = 'xitchat_accepted_v1';
 const REPORTS_KEY = 'xitchat_reports_v1';
-const TRUSTED_KEY = 'xitchat_trusted_peers_v1'; // written by trustStore via localStorageService
+const TRUSTED_KEY = 'xitchat_trusted_peers_v1'; // VERIFIED set: written by trustStore after a safety-number check
+const CONTACTS_KEY = 'xitchat_contacts_v1';      // ADDED contacts: invite links, "add contact"
+
+export interface ContactEntry {
+  pubkey: string;
+  label?: string;
+  addedAt: number;
+  /** Safety number checked in person (trustStore). */
+  verified: boolean;
+}
 const MAX_REPORTS = 50;
 
 export const SAFETY_EMAIL = 'safety@xitchat.app';
@@ -71,12 +80,57 @@ export const contactPolicy = {
     return readJson<string[]>(BLOCKED_KEY, []);
   },
 
-  /** True when the user has added this key as a contact (invite or safety-number check). */
+  /** True when the user added this key as a contact (invite link) or verified it. */
   isKnownContact(pubkey: string): boolean {
+    const pk = normalize(pubkey);
+    if (!pk) return false;
+    return this.listContacts().some(c => c.pubkey === pk);
+  },
+
+  /** True only after a safety-number check (verify-peer modal). */
+  isVerified(pubkey: string): boolean {
     const pk = normalize(pubkey);
     if (!pk) return false;
     const list = readJson<{ pubkey?: string }[]>(TRUSTED_KEY, []);
     return Array.isArray(list) && list.some(p => normalize(p?.pubkey || '') === pk);
+  },
+
+  /**
+   * Added contacts plus verified keys (a verified key is always a contact, so
+   * users who verified before contacts existed are not downgraded).
+   */
+  listContacts(): ContactEntry[] {
+    const out = new Map<string, ContactEntry>();
+    const added = readJson<{ pubkey?: string; label?: string; addedAt?: number }[]>(CONTACTS_KEY, []);
+    for (const c of Array.isArray(added) ? added : []) {
+      const pk = normalize(c?.pubkey || '');
+      if (/^[0-9a-f]{64}$/.test(pk)) out.set(pk, { pubkey: pk, label: c.label, addedAt: Number(c.addedAt) || 0, verified: false });
+    }
+    const verified = readJson<{ pubkey?: string; label?: string; verifiedAt?: number }[]>(TRUSTED_KEY, []);
+    for (const v of Array.isArray(verified) ? verified : []) {
+      const pk = normalize(v?.pubkey || '');
+      if (!/^[0-9a-f]{64}$/.test(pk)) continue;
+      const prev = out.get(pk);
+      out.set(pk, { pubkey: pk, label: prev?.label || v.label, addedAt: prev?.addedAt || Number(v.verifiedAt) || 0, verified: true });
+    }
+    return Array.from(out.values()).sort((a, b) => b.addedAt - a.addedAt);
+  },
+
+  /** Add (or relabel) a contact. Does NOT mark it verified. */
+  addContact(pubkey: string, label?: string) {
+    const pk = normalize(pubkey);
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
+    const list = readJson<{ pubkey: string; label?: string; addedAt: number }[]>(CONTACTS_KEY, []).filter(c => normalize(c?.pubkey || '') !== pk);
+    const clean = label ? String(label).replace(/[^\w.@-]/g, '').slice(0, 32) : undefined;
+    writeJson(CONTACTS_KEY, [{ pubkey: pk, label: clean ? (clean.startsWith('@') ? clean : `@${clean}`) : undefined, addedAt: Date.now() }, ...list]);
+    notifyChanged();
+  },
+
+  /** Remove from added contacts (verification is removed separately via trustStore.unverify). */
+  removeContact(pubkey: string) {
+    const pk = normalize(pubkey);
+    writeJson(CONTACTS_KEY, readJson<{ pubkey?: string }[]>(CONTACTS_KEY, []).filter(c => normalize(c?.pubkey || '') !== pk));
+    notifyChanged();
   },
 
   /** The user accepted a message request from this key (it is not a verified contact). */
@@ -101,8 +155,7 @@ export const contactPolicy = {
   /** Display label the user saved for a contact, if any. */
   contactLabel(pubkey: string): string | undefined {
     const pk = normalize(pubkey);
-    const list = readJson<{ pubkey?: string; label?: string }[]>(TRUSTED_KEY, []);
-    return Array.isArray(list) ? list.find(p => normalize(p?.pubkey || '') === pk)?.label : undefined;
+    return this.listContacts().find(c => c.pubkey === pk)?.label;
   },
 
   saveReport(report: SavedReport) {

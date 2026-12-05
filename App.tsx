@@ -40,6 +40,7 @@ import { isStandalonePwa, type BeforeInstallPromptEvent } from './services/insta
 import { importContactInvite, parseInviteParamFromUrl } from './services/contactInvite';
 import InvitePanel from './components/InvitePanel';
 import { contactPolicy, SAFETY_EMAIL } from './services/contactPolicy';
+import { displayHandle } from './services/displayName';
 import { gameSession } from './services/games/gameSession';
 import { resolveRecipient, roomIdFromName, cleanNick, loadSavedContacts, type ChatCommand } from './services/chatCommands';
 import { nip19 } from 'nostr-tools';
@@ -443,7 +444,7 @@ const App: React.FC = () => {
             const handshakeNode = handshakePersistence.recordHandshake({
               id: senderId,
               name: message.senderName || 'Unknown Node',
-              handle: message.senderHandle || `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`,
+              handle: displayHandle(senderId, message.senderHandle),
               avatar: '/icon-192.png',
               connectionType: handshakeType
             });
@@ -476,10 +477,7 @@ const App: React.FC = () => {
                 const radarPeer = radarPeersRef.current.find(p => p.id === senderId);
                 const meshPeer = hybridMesh.getPeers().find(p => p.id === senderId);
                 const participantId = senderId;
-                const participantHandle =
-                  contactPolicy.contactLabel(senderId) ||
-                  message.senderHandle || radarPeer?.handle || meshPeer?.handle ||
-                  `@${String(senderId).replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase() || 'peer'}`;
+                const participantHandle = displayHandle(senderId, message.senderHandle || radarPeer?.handle || meshPeer?.handle);
                 const participantName =
                   message.senderName || radarPeer?.name || meshPeer?.name || 'Unknown Node';
 
@@ -511,7 +509,7 @@ const App: React.FC = () => {
               const newMessage: Message = {
                 id: message.id || Math.random().toString(36).substr(2, 9),
                 senderId,
-                senderHandle: message.senderHandle || targetChat.participant.handle,
+                senderHandle: displayHandle(senderId, message.senderHandle || targetChat.participant.handle),
                 text: message.content,
                 timestamp: message.timestamp || Date.now(),
                 imageUrl: message.imageUrl,
@@ -520,7 +518,7 @@ const App: React.FC = () => {
                 signerPk: message.signerPk || senderId,
                 // "Verified" means a contact the user added, not merely a valid
                 // signature: every accepted message is signed, strangers included.
-                verified: contactPolicy.isKnownContact(senderId),
+                verified: contactPolicy.isVerified(senderId),
                 via: message.connectionType
               };
 
@@ -534,7 +532,7 @@ const App: React.FC = () => {
                   id: senderId || targetChat.participant.id,
                   // A saved contact name wins over the handle the sender claims.
                   name: contactPolicy.contactLabel(senderId) || message.senderName || targetChat.participant.name,
-                  handle: contactPolicy.contactLabel(senderId) || message.senderHandle || targetChat.participant.handle
+                  handle: displayHandle(senderId, message.senderHandle || targetChat.participant.handle)
                 },
                 messages: [...targetChat.messages, newMessage],
                 lastMessage: message.content,
@@ -1448,11 +1446,15 @@ const App: React.FC = () => {
   };
 
   const handleNostrPeerChat = (peer: NostrPeer) => {
+    // Chats are keyed by the raw pubkey (never `nostr-<id>`), so messages from
+    // this person land in the same chat and sending routes by verified key.
+    const pk = String(peer.publicKey || peer.id || '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(pk)) return;
     const user: User = {
-      id: `nostr-${peer.id}`,
+      id: pk,
       name: peer.name || 'Nostr User',
-      handle: peer.nip05 || `@${peer.id.substring(0, 8)}`,
-      avatar: peer.picture || '/icon-192.png',
+      handle: displayHandle(pk, peer.name),
+      avatar: '/icon-192.png', // remote profile pictures are not loaded into chats
       status: 'Online',
       mood: peer.about || 'Connected via Nostr'
     };

@@ -5,6 +5,7 @@
 // mesh, and anyone can verify who posted it. Listings are PUBLIC.
 // Prices are free text (ZAR or XC); there are no payments here.
 
+import { myHandleRaw } from './displayName';
 import type { Listing } from '../types';
 import { contactPolicy } from './contactPolicy';
 import { nostrService } from './nostrService';
@@ -91,7 +92,7 @@ class RealMarketplaceService {
   }
 
   private myHandle(): string {
-    const h = localStorage.getItem('xitchat_handle') || 'anon';
+    const h = myHandleRaw();
     return h.startsWith('@') ? h : `@${h}`;
   }
 

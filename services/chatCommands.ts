@@ -212,10 +212,20 @@ export function recentSpeakers(
   return out;
 }
 
-/** Contacts the user saved (invite link or safety-number check), as stored by trustStore. */
+/**
+ * Contacts the user saved: added via invite (xitchat_contacts_v1) or verified
+ * by safety number (xitchat_trusted_peers_v1). Read directly so this module
+ * stays dependency-free; mirrors contactPolicy.listContacts().
+ */
 export function loadSavedContacts(): SavedContact[] {
-  const list = readJson<{ pubkey?: string; label?: string }[]>('xitchat_trusted_peers_v1', []);
-  return Array.isArray(list)
-    ? list.filter(p => typeof p?.pubkey === 'string').map(p => ({ pubkey: String(p.pubkey), label: p.label }))
-    : [];
+  const out = new Map<string, SavedContact>();
+  for (const key of ['xitchat_contacts_v1', 'xitchat_trusted_peers_v1']) {
+    const list = readJson<{ pubkey?: string; label?: string }[]>(key, []);
+    for (const p of Array.isArray(list) ? list : []) {
+      if (typeof p?.pubkey !== 'string') continue;
+      const pk = p.pubkey.toLowerCase();
+      out.set(pk, { pubkey: pk, label: out.get(pk)?.label || p.label });
+    }
+  }
+  return Array.from(out.values());
 }

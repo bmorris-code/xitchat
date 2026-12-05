@@ -202,7 +202,9 @@ const MessageList: React.FC<MessageListProps> = ({
     // VERIFIED = a contact the user added (invite or safety number). Every
     // accepted message is signed, so a valid signature alone proves nothing
     // about who the sender is.
-    if (contactPolicy.isKnownContact(msg.signerPk)) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
+    if (contactPolicy.isVerified(msg.signerPk || '')) return { label: 'VERIFIED', className: 'text-[#00ff41] border-[#00ff41]/40 bg-[#00ff41]/10' };
+    // Added (invite link) but the safety number was never checked.
+    if (contactPolicy.isKnownContact(msg.signerPk || '')) return { label: 'CONTACT', className: 'text-cyan-300 border-cyan-500/40 bg-cyan-500/10' };
     return { label: 'UNKNOWN SENDER', className: 'text-amber-400 border-amber-500/40 bg-amber-500/10' };
   };
 
@@ -250,7 +252,7 @@ const MessageList: React.FC<MessageListProps> = ({
                   {getVerificationTag(msg)!.label}
                 </span>
               )}
-              {getVerificationTag(msg)?.label === 'UNKNOWN SENDER' && !chat.isRequest && msg.signerPk && onVerifyPeer && (
+              {['UNKNOWN SENDER', 'CONTACT'].includes(getVerificationTag(msg)?.label || '') && !chat.isRequest && msg.signerPk && onVerifyPeer && (
                 <button
                   onClick={() => onVerifyPeer(msg.signerPk!, msg.senderHandle || chat.participant.handle)}
                   className="text-[7px] font-black border px-1 uppercase tracking-tighter ml-1 text-amber-300 border-amber-500/40 bg-amber-500/5 hover:bg-amber-500/10"

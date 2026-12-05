@@ -1,6 +1,7 @@
 // Hybrid Mesh Service - Bluetooth + WebRTC + Broadcast + WiFi P2P + Nostr
 // Automatically chooses best available P2P method and combines them
 
+import { myHandleRaw } from './displayName';
 import { contactPolicy } from './contactPolicy';
 import { workingBluetoothMesh, WorkingMeshNode } from './workingBluetoothMesh';
 import { wifiP2P, WiFiPeer } from './wifiP2P';
@@ -234,7 +235,7 @@ class HybridMeshService {
 
       // Keep native WiFi identity aligned with app profile for peer mapping.
       try {
-        const handle = localStorage.getItem('xitchat_handle') || 'anon';
+        const handle = myHandleRaw();
         const name = localStorage.getItem('xitchat_name') || handle || 'Anonymous';
         wifiP2P.setUserInfo(name, handle.startsWith('@') ? handle : `@${handle}`);
       } catch {
@@ -898,7 +899,7 @@ class HybridMeshService {
     try {
       await identityService.init();
       this.rotateHelloNonce();
-      const handle = localStorage.getItem('xitchat_handle') || 'anon';
+      const handle = myHandleRaw();
       const name = localStorage.getItem('xitchat_name') || handle;
       const hello: Record<string, any> = {
         type: 'hello',
@@ -1109,7 +1110,7 @@ class HybridMeshService {
     await identityService.init();
     const sk = identityService.getSecretKey();
 
-    const myHandle = localStorage.getItem('xitchat_handle') || 'anon';
+    const myHandle = myHandleRaw();
     const myName = localStorage.getItem('xitchat_name') || myHandle || 'Anonymous';
     const inner: Record<string, any> = {
       content,

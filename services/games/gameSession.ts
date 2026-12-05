@@ -67,7 +67,7 @@ class GameSessionService {
     const out = new Map<string, GameContact>();
     const chats = readJson<any[]>('xitchat_chats_v2', []);
     const handleOf = (pk: string) => chats.find(c => normalize(c?.participant?.id) === pk)?.participant?.handle;
-    for (const p of readJson<any[]>('xitchat_trusted_peers_v1', [])) {
+    for (const p of contactPolicy.listContacts()) {
       const pk = normalize(p?.pubkey);
       if (isPubkey(pk) && !contactPolicy.isBlocked(pk)) out.set(pk, { pubkey: pk, name: p.label || handleOf(pk) || `@${pk.slice(0, 8)}` });
     }

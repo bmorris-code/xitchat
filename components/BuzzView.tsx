@@ -1,4 +1,5 @@
 
+import { myHandleRaw } from '../services/displayName';
 import React, { useState, useEffect, useMemo } from 'react';
 import { xcEconomy } from '../services/xcEconomy';
 import { listenPublicEvents, signTemplate, publishPublicEvent, tagValue, tagValues, coarseGeohash } from '../services/publicEvents';
@@ -126,7 +127,7 @@ const BuzzView: React.FC<BuzzViewProps> = ({ onBack }) => {
   const [copyToast, setCopyToast] = useState<string | null>(null);
 
   const myName = localStorage.getItem('xitchat_name') || 'Anonymous';
-  const rawHandle = localStorage.getItem('xitchat_handle') || 'anon';
+  const rawHandle = myHandleRaw();
   const myHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
 
   const toast = (msg: string) => {
