@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { geohashChannels, GeohashChannel } from '../services/geohashChannels';
 import { showToast } from './TerminalModal';
+import { SA_ROOMS } from '../services/defaultRooms';
 
 interface RoomsViewProps {
   onJoinRoom: (roomId: string) => void;
@@ -153,13 +154,31 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
     }
   };
 
-  // Combine global and nearby rooms, avoiding duplicates
+  // Combine global and nearby rooms, avoiding duplicates. City/campus rooms
+  // have their own sections below.
   const allRooms = [...globalRooms];
   nearbyRooms.forEach(room => {
-    if (!allRooms.find(r => r.id === room.id)) {
+    if (!allRooms.find(r => r.id === room.id) && !SA_ROOMS.some(r => r.id === room.id)) {
       allRooms.push(room);
     }
   });
+
+  const namedRoomAsChannel = (r: typeof SA_ROOMS[number]): GeohashChannel => ({
+    id: r.id,
+    geohash: 'global',
+    name: r.slug,
+    participants: [],
+    desc: r.description,
+    description: r.description,
+    tags: [r.group === 'Cities' ? 'city' : 'campus'],
+    isPublic: true,
+    requiresInvite: false,
+    createdBy: 'system',
+    createdAt: 0,
+    lastActivity: 0,
+    messageCount: 0,
+    isEncrypted: false
+  } as any);
 
   return (
     <div className="flex-1 flex flex-col p-4 sm:p-6 overflow-y-auto bg-black text-current no-scrollbar relative">
@@ -236,6 +255,31 @@ const RoomsView: React.FC<RoomsViewProps> = ({ onJoinRoom }) => {
           </div>
         ))}
       </div>
+
+      {(['Cities', 'Campuses'] as const).map(group => (
+        <div key={group} className="max-w-3xl mx-auto w-full mt-10">
+          <h3 className="text-[11px] font-bold uppercase tracking-[0.3em] opacity-60 mb-3 flex items-center gap-2">
+            <i className={`fa-solid ${group === 'Cities' ? 'fa-city' : 'fa-graduation-cap'} text-[10px]`}></i>
+            {group.toLowerCase()}
+            <span className="text-[8px] bg-amber-500/10 text-amber-400 border border-amber-500/30 px-1.5 py-0.5 font-bold tracking-normal">PUBLIC</span>
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {SA_ROOMS.filter(r => r.group === group).map(r => (
+              <button
+                key={r.id}
+                onClick={() => handleConnectRequest(namedRoomAsChannel(r))}
+                className="text-left border border-current border-opacity-10 bg-[#050505] px-4 py-3 hover:bg-white/[0.03] hover:border-white/40 transition-all"
+              >
+                <span className="font-bold text-white">#{r.slug}</span>
+                <span className="block text-[10px] opacity-40 mt-0.5">{r.description}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+      <p className="max-w-3xl mx-auto w-full mt-3 text-[10px] opacity-40">
+        tip: type <span className="text-[#00ff41]">/join #anyname</span> in any chat to open a public room by name.
+      </p>
 
       <div className="mt-12 p-6 border border-current border-dashed opacity-10 text-center">
         <p className="text-[10px] font-bold uppercase tracking-[0.4em] text-white/40">
