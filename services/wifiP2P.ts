@@ -28,7 +28,6 @@ class WiFiP2PService {
   private myName: string = 'Anonymous';
   private myHandle: string = '@anon';
   private broadcastChannel: BroadcastChannel;
-  private readonly nostrSignalingPrefix = 'xitchat-wifi:';
   private isDiscovering = false;
   private announceInterval: any = null;
   private listeners: { [key: string]: ((data: any) => void)[] } = {};
@@ -48,7 +47,6 @@ class WiFiP2PService {
   private pendingCandidates: Map<string, RTCIceCandidate[]> = new Map();
 
   // ── FIX #3: store Nostr unsub so disconnect() can clean it up ──
-  private nostrSignalUnsub: (() => void) | null = null;
 
   private fallbackHandle(id: string): string {
     return `@${(id || 'peer').replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'peer'}`;
@@ -74,23 +72,9 @@ class WiFiP2PService {
       this.broadcastChannel = null as any;
     }
 
-    this.setupNostrSignaling();
-  }
-
-  private setupNostrSignaling(): void {
-    // ── FIX #3: store unsub and clean up previous before re-subscribing ──
-    if (this.nostrSignalUnsub) { this.nostrSignalUnsub(); this.nostrSignalUnsub = null; }
-
-    this.nostrSignalUnsub = nostrService.subscribe('channelMessageReceived', (event: any) => {
-      if (!event?.content || typeof event.content !== 'string') return;
-      if (!event.content.startsWith(this.nostrSignalingPrefix)) return;
-      try {
-        const signalData = JSON.parse(event.content.replace(this.nostrSignalingPrefix, ''));
-        this.handleIncomingMessage(signalData, 'nostr');
-      } catch (error) {
-        console.error('Failed to parse Nostr channel signal:', error);
-      }
-    });
+    // No Nostr signalling: SDP/ICE carry IP addresses and must never be
+    // published. Browser peers use ablyWebRTC (targeted, token-scoped);
+    // same-origin tabs use the local BroadcastChannel above.
   }
 
   private setupNativeWiFiDirectListeners(WiFiDirect: any): void {
@@ -308,16 +292,9 @@ class WiFiP2PService {
       try { this.broadcastChannel.postMessage(payload); } catch {}
     }
 
-    // Chat frames never go to Nostr (see sendMessage); only WebRTC set-up does.
-    if (type === 'chat') return;
-
-    try {
-      if (nostrService.isConnected()) {
-        await nostrService.publishChannelMessage('xitchat-wifi-signaling', `${this.nostrSignalingPrefix}${payload}`);
-      }
-    } catch (error) {
-      console.debug('Nostr signaling failed:', error);
-    }
+    // Nothing here is ever published to Nostr: signalling (SDP/ICE) exposes
+    // IP addresses and announces expose names, so they stay on the local
+    // BroadcastChannel only.
   }
 
   async initialize(): Promise<boolean> {
@@ -490,7 +467,6 @@ class WiFiP2PService {
     this.peers.clear();
     if (this.broadcastChannel) this.broadcastChannel.close();
     // ── FIX #3: unsubscribe Nostr listener ──
-    if (this.nostrSignalUnsub) { this.nostrSignalUnsub(); this.nostrSignalUnsub = null; }
     this.emit('disconnected');
   }
 
