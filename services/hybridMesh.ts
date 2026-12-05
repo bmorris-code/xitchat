@@ -16,10 +16,24 @@ import { localMeshRelay } from './localMeshRelay';
 import * as nostrTools from 'nostr-tools';
 import { identityService } from './identityService';
 import {
-  DEFAULT_DM_TTL, GIFT_WRAP_KIND, MESH_PUBLIC_KIND, MeshFrame, SeenCache,
+  DEFAULT_DM_TTL, GIFT_WRAP_KIND, MAX_FRAME_BYTES, MESH_PUBLIC_KIND, MeshFrame, SeenCache,
   encodeFrame, giftWrapRecipient, isPubkeyHex, parseFrame, signPublicEvent,
   unwrapDirectMessage, verifySignedEvent, wrapDirectMessage
 } from './meshEnvelope';
+import { PersistentSeenSet } from './persistentSeen';
+import { fitImageDataUrl } from './imageFit';
+
+const HELLO_NONCE = /^[0-9a-f]{32}$/;
+
+function randomNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
 
 export type MeshConnectionType = 'bluetooth' | 'webrtc' | 'broadcast' | 'wifi' | 'nostr' | 'relay';
 
@@ -79,10 +93,33 @@ class HybridMeshService {
 
   // Envelope routing state
   private seen = new SeenCache(4000);
+  // Private message ids (NIP-17 rumor ids) survive restarts so relays and
+  // store-and-forward peers can't make us process the same DM twice.
+  private dmSeen = new PersistentSeenSet('xitchat_seen_dm_v1', 3000);
   private routes = new Map<string, Map<string, { type: MeshConnectionType; serviceId: string; lastSeen: number }>>();
   private storeForward = new Map<string, { raw: string; expires: number }>();
+  private pendingAcks = new Map<string, string>(); // our messageId -> gift wrap id kept for store-and-forward
   private helloTimer: ReturnType<typeof setInterval> | null = null;
   private readonly STORE_FORWARD_MAX = 200;
+  private readonly ROUTE_MAX_PUBKEYS = 1000;
+  private readonly ROUTE_TTL_MS = 10 * 60 * 1000;
+  private readonly PEER_MAX = 500;
+  private readonly PEER_TTL_MS = 10 * 60 * 1000;
+  private readonly PEER_STALE_MS = 90 * 1000;
+  private readonly NEW_PUBKEYS_PER_LINK_PER_MIN = 5;
+  private readonly CONTROL_MAX_AGE_SEC = 10 * 60;
+  // Signed payload budget (chars) before gift wrapping roughly doubles it.
+  private readonly DM_PAYLOAD_BUDGET = 30000;
+
+  // Link-bound hellos: a route to a pubkey is only learned when that key signs
+  // a hello echoing the random nonce we sent on that same link. Replaying an
+  // old hello (with any hop count) therefore cannot redirect our traffic.
+  private helloNonce = randomNonce();
+  private prevHelloNonce = '';
+  private helloNonceAt = Date.now();
+  private linkNonces = new Map<string, string>();     // "type:linkId" -> nonce the neighbour sent us
+  private repliedNonces = new Map<string, string>();  // "type:linkId" -> nonce we already answered
+  private newPubkeysOnLink = new Map<string, { count: number; since: number }>();
   private readonly STORE_FORWARD_MS = 24 * 60 * 60 * 1000;
   private readonly PUBLIC_MAX_AGE_SEC = 15 * 60;
   private readonly PUBLIC_NOSTR_TYPES = new Set(['buzz_item']);
@@ -151,12 +188,12 @@ class HybridMeshService {
     const normalizedName = senderName ? this.normalizePeerName(senderName, fromId) : undefined;
 
     if (current) {
-      const nextHandle = normalizedHandle || current.handle;
-      const nextName = normalizedName || current.name;
-      if (nextHandle !== current.handle || nextName !== current.name) {
-        this.peers.set(fromId, { ...current, handle: nextHandle, name: nextName, lastSeen: Date.now() });
-        this.notifyPeersUpdated();
-      }
+      const latest = this.peers.get(fromId) || current;
+      const nextHandle = normalizedHandle || latest.handle;
+      const nextName = normalizedName || latest.name;
+      const wasConnected = latest.isConnected;
+      this.peers.set(fromId, { ...latest, handle: nextHandle, name: nextName, lastSeen: Date.now(), isConnected: true });
+      if (nextHandle !== latest.handle || nextName !== latest.name || !wasConnected) this.notifyPeersUpdated();
       return;
     }
 
@@ -248,7 +285,10 @@ class HybridMeshService {
       this.isInitialized = true;
       void this.sendHello();
       if (this.helloTimer) clearInterval(this.helloTimer);
-      this.helloTimer = setInterval(() => { void this.sendHello(); }, 30000);
+      this.helloTimer = setInterval(() => {
+        this.maintain();
+        void this.helloAllLinks();
+      }, 30000);
       console.log('≡ƒöÑ SERVERLESS MESH INITIALIZATION COMPLETE ---', initializedTypes);
       console.log('≡ƒôí Active networks:', initializedTypes.join(', '));
       return initializedTypes;
@@ -323,6 +363,9 @@ class HybridMeshService {
         this.activeServices.wifi = true;
         wifiP2P.startDiscovery();
         wifiP2P.subscribe('peerFound', (peer: WiFiPeer) => this.updateSinglePeer(peer, 'wifi'));
+        // Connection state changes arrive as peersUpdated; without this a peer
+        // stays "not connected" and nothing is ever sent to it.
+        wifiP2P.subscribe('peersUpdated', (peers: WiFiPeer[]) => this.updatePeers(peers, 'wifi'));
         wifiP2P.subscribe('messageReceived', (msg: any) => this.handleMessage('wifi', msg));
         return true;
       }
@@ -371,6 +414,12 @@ class HybridMeshService {
         this.activeServices.bluetooth = true;
         workingBluetoothMesh.subscribe('peersUpdated', (peers: WorkingMeshNode[]) => this.updatePeers(peers, 'bluetooth'));
         workingBluetoothMesh.subscribe('messageReceived', (msg: any) => this.handleMessage('bluetooth', msg));
+        // GATT link writable: introduce ourselves with a signed, link-bound hello.
+        workingBluetoothMesh.subscribe('linkReady', (ev: any) => {
+          if (!ev?.id) return;
+          void this.sendHello({ type: 'bluetooth', serviceId: ev.id });
+          this.flushStoreForwardTo('bluetooth', ev.id);
+        });
 
         // Auto-start scanning if possible (on native platforms)
         workingBluetoothMesh.startScanning().catch(e => console.log('Bluetooth auto-scan skipped:', e));
@@ -611,8 +660,11 @@ class HybridMeshService {
       // (NIP-17 seal signature / relay-verified NIP-04). Public kind:1 notes
       // are handled by their own feature services (rooms, broadcast), not here.
       if (message?.type !== 'direct' || !isPubkeyHex(message?.from)) return;
-      if (message.id && !this.seen.add(String(message.id))) return;
-      this.processPayload('nostr', message.from, message.from, String(raw ?? ''), { direct: true, eventId: message.id });
+      if (message.id && !this.dmSeen.add(String(message.id))) return;
+      const ts = message.timestamp instanceof Date ? message.timestamp.getTime() : Number(message.timestamp) || Date.now();
+      this.processPayload('nostr', message.from, message.from, String(raw ?? ''), {
+        direct: true, eventId: message.id, createdAt: Math.floor(ts / 1000), hops: 0
+      });
       return;
     }
 
@@ -625,8 +677,11 @@ class HybridMeshService {
 
   private handleFrame(connectionType: MeshConnectionType, transportId: string, frame: MeshFrame) {
     const ev = frame.ev;
-    if (!this.seen.add(ev.id)) return;          // duplicate or loop
+    if (this.seen.has(ev.id)) return;           // duplicate or loop
+    // Verify BEFORE caching the id: otherwise a corrupted copy carrying a real
+    // event's id would make us drop the genuine one.
     if (!verifySignedEvent(ev)) return;         // never process or relay forged events
+    this.seen.add(ev.id);
 
     const me = identityService.getPublicKeySync();
     if (!me) return;
@@ -638,9 +693,11 @@ class HybridMeshService {
         try { sk = identityService.getSecretKey(); } catch { return; }
         const dm = unwrapDirectMessage(ev, sk);
         if (!dm) return;
-        if (!this.seen.add(dm.id)) return;      // same DM already arrived on another transport
-        if (frame.hops === 0 && connectionType !== 'nostr') this.learnRoute(dm.sender, connectionType, transportId);
-        this.processPayload(connectionType, dm.sender, transportId, dm.content, { direct: true, eventId: dm.id });
+        // Same DM already arrived on another transport, or before a restart.
+        if (!this.dmSeen.add(dm.id)) return;
+        this.processPayload(connectionType, dm.sender, transportId, dm.content, {
+          direct: true, eventId: dm.id, createdAt: dm.createdAt, hops: frame.hops
+        });
         return;
       }
       // Addressed to someone else: carry it onward (opaque to us).
@@ -652,8 +709,9 @@ class HybridMeshService {
       if (ev.pubkey === me) return;
       const ageSec = Math.floor(Date.now() / 1000) - ev.created_at;
       if (ageSec > this.PUBLIC_MAX_AGE_SEC || ageSec < -300) return; // stale or replayed
-      if (frame.hops === 0 && connectionType !== 'nostr') this.learnRoute(ev.pubkey, connectionType, transportId);
-      this.processPayload(connectionType, ev.pubkey, transportId, ev.content, { direct: false, eventId: ev.id });
+      this.processPayload(connectionType, ev.pubkey, transportId, ev.content, {
+        direct: false, eventId: ev.id, createdAt: ev.created_at, hops: frame.hops
+      });
       this.relayFrame(frame, connectionType, transportId);
     }
   }
@@ -695,11 +753,24 @@ class HybridMeshService {
     }
   }
 
+  /** Only called for a hello that echoed our nonce on this link (see handleHello). */
   private learnRoute(pubkey: string, type: MeshConnectionType, serviceId: string) {
     if (!isPubkeyHex(pubkey) || !serviceId) return;
     let routes = this.routes.get(pubkey);
-    if (!routes) { routes = new Map(); this.routes.set(pubkey, routes); }
+    if (routes) this.routes.delete(pubkey); // re-insert: most recently used last
+    else routes = new Map();
+    this.routes.set(pubkey, routes);
     routes.set(`${type}:${serviceId}`, { type, serviceId, lastSeen: Date.now() });
+    while (routes.size > 8) {
+      const oldest = routes.keys().next().value;
+      if (oldest === undefined) break;
+      routes.delete(oldest);
+    }
+    while (this.routes.size > this.ROUTE_MAX_PUBKEYS) {
+      const oldest = this.routes.keys().next().value;
+      if (oldest === undefined) break;
+      this.routes.delete(oldest);
+    }
     const transportPeer = this.peers.get(serviceId);
     if (transportPeer && transportPeer.id !== pubkey) {
       this.peers.set(serviceId, { ...transportPeer, pubkey });
@@ -709,7 +780,7 @@ class HybridMeshService {
   private getRoutes(pubkey: string): Array<{ type: MeshConnectionType; serviceId: string }> {
     const routes = this.routes.get(pubkey);
     if (!routes) return [];
-    const cutoff = Date.now() - 5 * 60 * 1000;
+    const cutoff = Date.now() - this.ROUTE_TTL_MS;
     return Array.from(routes.values())
       .filter(r => r.lastSeen > cutoff)
       .sort((a, b) => b.lastSeen - a.lastSeen);
@@ -752,6 +823,9 @@ class HybridMeshService {
     if (this.activeServices.local) attempts.push(localMeshRelay.sendMessage(raw).catch(() => false));
     for (const p of this.peers.values()) {
       if (!p.isConnected || !p.serviceId || p.serviceId === excludeServiceId) continue;
+      // Identity entries (keyed by pubkey) point at the same link as their
+      // transport entry; sending to both would double every frame.
+      if (p.verified || p.id === p.pubkey) continue;
       if (p.connectionType === 'wifi' && this.activeServices.wifi) attempts.push(wifiP2P.sendMessage(p.serviceId, raw).catch(() => false));
       if (p.connectionType === 'bluetooth' && this.activeServices.bluetooth) attempts.push(workingBluetoothMesh.sendMessage(p.serviceId, raw).catch(() => false));
     }
@@ -785,22 +859,55 @@ class HybridMeshService {
     return 1;
   }
 
-  private safeMediaUrl(url: unknown): string | undefined {
-    if (typeof url !== 'string' || url.length > 60000) return undefined;
+  private safeMediaUrl(url: unknown, maxLen = 60000): string | undefined {
+    if (typeof url !== 'string' || url.length > maxLen) return undefined;
     if (/^data:image\/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(url)) return url;
     if (/^data:video\/(mp4|webm);base64,[A-Za-z0-9+/=]+$/.test(url)) return url;
     if (/^https:\/\/[^\s"'<>]+$/.test(url)) return url;
     return undefined;
   }
 
-  /** Signed "hello" so neighbours can bind our pubkey to the link they heard it on. */
+  private rotateHelloNonce() {
+    if (Date.now() - this.helloNonceAt < 10 * 60 * 1000) return;
+    this.prevHelloNonce = this.helloNonce;
+    this.helloNonce = randomNonce();
+    this.helloNonceAt = Date.now();
+  }
+
+  private boundedSet(map: Map<string, string>, key: string, value: string, max = 500) {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  /**
+   * Signed "hello". It carries our current nonce `n`; on a targeted link it
+   * also echoes the nonce that neighbour sent us. A neighbour only binds our
+   * pubkey to the link when the echo matches its own nonce, which proves the
+   * hello was signed just now for that link rather than replayed.
+   */
   private async sendHello(target?: { type: MeshConnectionType; serviceId: string }) {
     try {
       await identityService.init();
+      this.rotateHelloNonce();
       const handle = localStorage.getItem('xitchat_handle') || 'anon';
       const name = localStorage.getItem('xitchat_name') || handle;
+      const hello: Record<string, any> = {
+        type: 'hello',
+        handle: handle.startsWith('@') ? handle : `@${handle}`,
+        name,
+        n: this.helloNonce
+      };
+      if (target) {
+        const echo = this.linkNonces.get(`${target.type}:${target.serviceId}`);
+        if (echo) hello.echo = echo;
+      }
       const payload = JSON.stringify({
-        content: JSON.stringify({ type: 'hello', handle: handle.startsWith('@') ? handle : `@${handle}`, name }),
+        content: JSON.stringify(hello),
         timestamp: Date.now(),
         messageId: `hello-${Date.now()}`
       });
@@ -814,11 +921,176 @@ class HybridMeshService {
     }
   }
 
+  /** Periodic: a targeted hello on every live local link, so routes stay fresh. */
+  private async helloAllLinks() {
+    const targets = Array.from(this.peers.values()).filter(p =>
+      p.isConnected && !!p.serviceId && !p.verified && p.id !== p.pubkey &&
+      ['bluetooth', 'wifi', 'broadcast', 'webrtc', 'relay'].includes(p.connectionType));
+    if (targets.length === 0) { await this.sendHello(); return; }
+    const sentRelay = new Set<string>();
+    for (const p of targets) {
+      // The relay and same-device channels reach everyone with one send.
+      if (p.connectionType === 'relay' || p.connectionType === 'broadcast') {
+        if (sentRelay.has(p.connectionType) && !this.linkNonces.has(`${p.connectionType}:${p.serviceId}`)) continue;
+        sentRelay.add(p.connectionType);
+      }
+      await this.sendHello({ type: p.connectionType, serviceId: p.serviceId! });
+    }
+  }
+
+  /** Rate-limit how many unknown pubkeys one link may introduce (memory DoS guard). */
+  private allowNewPubkeyOnLink(linkKey: string): boolean {
+    const now = Date.now();
+    const entry = this.newPubkeysOnLink.get(linkKey);
+    if (!entry || now - entry.since > 60_000) {
+      this.newPubkeysOnLink.set(linkKey, { count: 1, since: now });
+      if (this.newPubkeysOnLink.size > 500) {
+        const oldest = this.newPubkeysOnLink.keys().next().value;
+        if (oldest !== undefined) this.newPubkeysOnLink.delete(oldest);
+      }
+      return true;
+    }
+    if (entry.count >= this.NEW_PUBKEYS_PER_LINK_PER_MIN) return false;
+    entry.count++;
+    return true;
+  }
+
+  private handleHello(pubkey: string, type: MeshConnectionType, linkId: string, inner: any, hops: number) {
+    const handle = typeof inner.handle === 'string' ? inner.handle.slice(0, 40) : undefined;
+    const name = typeof inner.name === 'string' ? inner.name.slice(0, 60) : undefined;
+
+    // A relayed or Nostr-delivered hello says nothing about our links.
+    if (hops !== 0 || type === 'nostr' || !linkId) {
+      if (this.peers.has(pubkey)) this.updatePeerIdentityFromMessage(pubkey, undefined, handle, name, type, false);
+      return;
+    }
+
+    const linkKey = `${type}:${linkId}`;
+    if (!this.peers.has(pubkey) && !this.allowNewPubkeyOnLink(linkKey)) return;
+
+    const theirNonce = typeof inner.n === 'string' && HELLO_NONCE.test(inner.n) ? inner.n : null;
+    if (theirNonce) this.boundedSet(this.linkNonces, linkKey, theirNonce);
+
+    const echoOk = typeof inner.echo === 'string' &&
+      (inner.echo === this.helloNonce || (!!this.prevHelloNonce && inner.echo === this.prevHelloNonce));
+
+    if (echoOk) {
+      this.learnRoute(pubkey, type, linkId);
+      this.updatePeerIdentityFromMessage(pubkey, linkId, handle, name, type, true);
+    } else {
+      // Display only: no route, no rebinding of an existing entry.
+      this.updatePeerIdentityFromMessage(pubkey, undefined, handle, name, type, false);
+    }
+
+    // Answer each new nonce once so the neighbour can verify us as well.
+    if (theirNonce && this.repliedNonces.get(linkKey) !== theirNonce) {
+      this.boundedSet(this.repliedNonces, linkKey, theirNonce);
+      void this.sendHello({ type, serviceId: linkId });
+    }
+  }
+
+  /** Housekeeping: expire routes, stale peers, carried messages; cap sizes. */
+  private maintain() {
+    const now = Date.now();
+    this.rotateHelloNonce();
+
+    for (const [pubkey, routes] of this.routes) {
+      for (const [key, r] of routes) if (now - r.lastSeen > this.ROUTE_TTL_MS) routes.delete(key);
+      if (routes.size === 0) this.routes.delete(pubkey);
+    }
+
+    for (const [id, item] of this.storeForward) if (item.expires < now) this.storeForward.delete(id);
+
+    let changed = false;
+    for (const [id, p] of this.peers) {
+      const age = now - (p.lastSeen || 0);
+      const isIdentity = p.verified || p.id === p.pubkey;
+      if (isIdentity && age > this.PEER_TTL_MS) { this.peers.delete(id); changed = true; continue; }
+      if (isIdentity && p.connectionType !== 'nostr' && p.isConnected && age > this.PEER_STALE_MS) {
+        this.peers.set(id, { ...p, isConnected: false });
+        changed = true;
+      }
+    }
+    if (this.peers.size > this.PEER_MAX) {
+      const oldestFirst = Array.from(this.peers.values()).sort((a, b) => (a.lastSeen || 0) - (b.lastSeen || 0));
+      for (const p of oldestFirst.slice(0, this.peers.size - this.PEER_MAX)) this.peers.delete(p.id);
+      changed = true;
+    }
+    if (changed) this.notifyPeersUpdated();
+  }
+
+  /** Builds the signed, encrypted frame for a DM, shrinking an image if needed. */
+  private async buildDirectFrame(
+    sk: Uint8Array,
+    recipient: string,
+    inner: Record<string, any>
+  ): Promise<{ wrapId: string; raw: string; forwardRaw: string; wrap: any } | { error: 'too_large' | 'encrypt_failed' }> {
+    let budget = this.DM_PAYLOAD_BUDGET;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let payload = JSON.stringify(inner);
+      if (payload.length > budget && typeof inner.imageUrl === 'string') {
+        const rest = payload.length - inner.imageUrl.length;
+        const fitted = await fitImageDataUrl(inner.imageUrl, budget - rest);
+        if (!fitted) return { error: 'too_large' };
+        inner.imageUrl = fitted;
+        payload = JSON.stringify(inner);
+      }
+      if (payload.length > budget) return { error: 'too_large' };
+
+      let wrap: any;
+      try {
+        wrap = wrapDirectMessage(sk, recipient, payload);
+      } catch {
+        if (typeof inner.imageUrl === 'string') { budget = Math.floor(budget * 0.7); continue; }
+        return { error: 'encrypt_failed' };
+      }
+      const raw = encodeFrame(wrap, DEFAULT_DM_TTL, 0);
+      // Leave headroom for relays re-encoding ttl/hops.
+      if (byteLength(raw) <= MAX_FRAME_BYTES - 32) {
+        return { wrapId: wrap.id, raw, forwardRaw: encodeFrame(wrap, DEFAULT_DM_TTL - 1, 1), wrap };
+      }
+      if (typeof inner.imageUrl !== 'string') return { error: 'too_large' };
+      budget = Math.floor(budget * 0.7);
+    }
+    return { error: 'too_large' };
+  }
+
+  private notifyTooLarge(messageId: string, to: string) {
+    this.notifyListeners('sendFailed', { messageId, to, reason: 'too_large' });
+    try {
+      window.dispatchEvent(new CustomEvent('newTransmission', {
+        detail: { message: 'Not sent: this message is too large for the mesh. Try a smaller image or shorter text (videos cannot be sent privately yet).', type: 'system' }
+      }));
+    } catch { /* non-browser */ }
+  }
+
+  /** Drop the store-and-forward copy once the recipient has acknowledged it. */
+  private onAck(messageId: string) {
+    const wrapId = this.pendingAcks.get(messageId);
+    if (!wrapId) return;
+    this.pendingAcks.delete(messageId);
+    this.storeForward.delete(wrapId);
+  }
+
+  /**
+   * Typing indicator for one contact. Sent as a gift wrap over direct links
+   * only: never published, never stored, never flooded. Dropped if the
+   * contact has no verified identity.
+   */
+  async sendTyping(targetId: string | undefined, isTyping: boolean): Promise<void> {
+    const recipient = this.resolvePubkey(targetId);
+    if (!recipient) return;
+    await this.sendMessage(JSON.stringify({ type: 'typing', isTyping, timestamp: Date.now() }),
+      recipient, undefined, undefined, undefined, { ephemeral: true });
+  }
+
   /**
    * Send a payload.
    *  - With targetId: a NIP-17 gift wrap only the recipient can open, delivered
-   *    on known routes, flooded through the mesh if no route is known, and
-   *    published to Nostr relays when online. Never sent in the clear.
+   *    on known routes, flooded through the mesh if no route is known, kept for
+   *    store-and-forward until the recipient acknowledges it, and published to
+   *    Nostr relays when online. Never sent in the clear.
+   *    `ephemeral` (typing): direct routes only, no relay publish, no storage.
    *  - Without targetId: a signed PUBLIC mesh event (rooms, buzz, games…).
    *    Reaches Nostr only for allowlisted public types.
    */
@@ -827,7 +1099,8 @@ class HybridMeshService {
     targetId?: string,
     _legacyEncryptedData?: any,
     messageId?: string,
-    media?: { imageUrl?: string; videoUrl?: string; replyTo?: { senderHandle?: string; text?: string } }
+    media?: { imageUrl?: string; videoUrl?: string; replyTo?: { senderHandle?: string; text?: string } },
+    options?: { ephemeral?: boolean }
   ): Promise<boolean> {
     await identityService.init();
     const sk = identityService.getSecretKey();
@@ -841,12 +1114,12 @@ class HybridMeshService {
       senderHandle: myHandle.startsWith('@') ? myHandle : `@${myHandle}`,
       senderName: myName
     };
-    const imageUrl = this.safeMediaUrl(media?.imageUrl);
-    const videoUrl = this.safeMediaUrl(media?.videoUrl);
+    // Sender-side checks are shape only; size is enforced after wrapping.
+    const imageUrl = this.safeMediaUrl(media?.imageUrl, Infinity);
+    const videoUrl = this.safeMediaUrl(media?.videoUrl, Infinity);
     if (imageUrl) inner.imageUrl = imageUrl;
     if (videoUrl) inner.videoUrl = videoUrl;
     if (media?.replyTo) inner.replyTo = media.replyTo;
-    const payload = JSON.stringify(inner);
 
     if (targetId) {
       const recipient = this.resolvePubkey(targetId);
@@ -856,22 +1129,38 @@ class HybridMeshService {
         return false;
       }
 
-      const wrap = wrapDirectMessage(sk, recipient, payload);
-      this.seen.add(wrap.id);
-      const raw = encodeFrame(wrap, DEFAULT_DM_TTL, 0);
+      const built = await this.buildDirectFrame(sk, recipient, inner);
+      if ('error' in built) {
+        if (built.error === 'too_large') this.notifyTooLarge(inner.messageId, recipient);
+        else this.notifyListeners('sendFailed', { messageId: inner.messageId, to: recipient, reason: built.error });
+        return false;
+      }
+      this.seen.add(built.wrapId);
 
       let delivered = false;
       let via: MeshConnectionType | null = null;
       for (const route of this.getRoutes(recipient)) {
-        if (await this.sendRawVia(route.type, route.serviceId, raw)) { delivered = true; via = via || route.type; }
+        if (await this.sendRawVia(route.type, route.serviceId, built.raw)) { delivered = true; via = via || route.type; }
       }
+
+      if (options?.ephemeral) return delivered;
+
       if (!delivered) {
-        // No direct link: let the mesh carry it, and keep a copy to hand to peers we meet later.
-        if (await this.floodLocal(raw)) { delivered = true; via = 'relay'; }
-        this.rememberForForward(wrap.id, encodeFrame(wrap, DEFAULT_DM_TTL - 1, 1));
+        // No direct link: let the mesh carry it.
+        if (await this.floodLocal(built.raw)) { delivered = true; via = 'relay'; }
       }
+      // Keep a copy to hand to peers we meet later, until an ack arrives. A
+      // learned route is not proof of delivery: a neighbour could still drop it.
+      this.rememberForForward(built.wrapId, built.forwardRaw);
+      this.pendingAcks.set(String(inner.messageId), built.wrapId);
+      while (this.pendingAcks.size > this.STORE_FORWARD_MAX) {
+        const oldest = this.pendingAcks.keys().next().value;
+        if (oldest === undefined) break;
+        this.pendingAcks.delete(oldest);
+      }
+
       if (this.activeServices.nostr) {
-        const ok = await nostrService.publishSignedEvent(wrap);
+        const ok = await nostrService.publishSignedEvent(built.wrap);
         if (ok) { delivered = true; via = via || 'nostr'; }
       }
 
@@ -879,10 +1168,15 @@ class HybridMeshService {
       return delivered;
     }
 
+    const payload = JSON.stringify(inner);
     const ev = signPublicEvent(sk, payload);
-    this.seen.add(ev.id);
     const type = this.innerTypeOf(payload);
     const raw = encodeFrame(ev, this.ttlForPublic(type, content), 0);
+    if (byteLength(raw) > MAX_FRAME_BYTES - 32) {
+      console.warn('[mesh] public message too large; not sent');
+      return false;
+    }
+    this.seen.add(ev.id);
     const sentLocal = await this.floodLocal(raw);
     let sentNostr = false;
     if (this.activeServices.nostr && this.isPublicBridgeType(type)) {
@@ -901,10 +1195,12 @@ class HybridMeshService {
     senderPubkey: string,
     transportId: string,
     rawContent: string,
-    ctx: { direct: boolean; eventId?: string }
+    ctx: { direct: boolean; eventId?: string; createdAt?: number; hops?: number }
   ) {
     let content: any = rawContent;
-    let metadata: any = { direct: ctx.direct, verified: true };
+    // The signed event / rumor id is the fallback message id, so a payload
+    // without its own messageId is still deduplicated by the UI.
+    let metadata: any = { direct: ctx.direct, verified: true, messageId: ctx.eventId };
     const message = { from: senderPubkey, connectionType, direct: ctx.direct };
 
     try {
@@ -932,7 +1228,7 @@ class HybridMeshService {
             tor: parsed.tor,
             pow: parsed.pow,
             timestamp: parsed.timestamp,
-            messageId: parsed.messageId,
+            messageId: parsed.messageId || ctx.eventId,
             encryptedData: parsed.encryptedData,
             senderHandle: parsed.senderHandle,
             senderName: parsed.senderName
@@ -954,6 +1250,9 @@ class HybridMeshService {
           // accepted point-to-point (gift-wrapped), never from public broadcasts.
           const PRIVATE_ONLY = ['ai_request', 'ai_response', 'payment_request', 'payment_response', 'trade_request', 'trade_response', 'ack'];
           if (typeof inner.type === 'string' && PRIVATE_ONLY.includes(inner.type) && !ctx.direct) return;
+          // Old requests re-delivered by relays or carriers are not acted on again.
+          if (typeof inner.type === 'string' && PRIVATE_ONLY.includes(inner.type) && inner.type !== 'ack' &&
+              typeof ctx.createdAt === 'number' && Math.floor(Date.now() / 1000) - ctx.createdAt > this.CONTROL_MAX_AGE_SEC) return;
 
           if (inner.type === 'mesh_data') {
             const payload = inner.payload;
@@ -992,10 +1291,17 @@ class HybridMeshService {
           }
 
           if (inner.type === 'hello') {
-            // Signed identity announcement: binds this pubkey to the transport it arrived on.
-            const handle = typeof inner.handle === 'string' ? inner.handle.slice(0, 40) : undefined;
-            const name = typeof inner.name === 'string' ? inner.name.slice(0, 60) : undefined;
-            this.updatePeerIdentityFromMessage(senderPubkey, transportId, handle, name, connectionType, true);
+            if (ctx.direct) return; // hellos are public, link-local events
+            this.handleHello(senderPubkey, connectionType, transportId, inner, ctx.hops ?? 1);
+            return;
+          }
+
+          if (inner.type === 'typing') {
+            // Only honoured point-to-point; public typing events are ignored.
+            if (!ctx.direct) return;
+            this.notifyListeners('messageReceived', {
+              type: 'typing', from: senderPubkey, isTyping: !!inner.isTyping, connectionType
+            });
             return;
           }
 
@@ -1077,6 +1383,7 @@ class HybridMeshService {
             return;
           }
           if (inner.type === 'ack' && inner.messageId) {
+            this.onAck(String(inner.messageId));
             this.notifyListeners('ackReceived', {
               messageId: inner.messageId,
               from: senderPubkey,

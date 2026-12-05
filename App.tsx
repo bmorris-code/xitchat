@@ -1287,12 +1287,8 @@ const App: React.FC = () => {
       return updatedChats;
     });
 
-    // Broadcast deletion through mesh network for private chats
-    try {
-      await meshDataSync.syncChatMessageDelete(activeChatId, messageId);
-    } catch (error) {
-      console.error('Failed to sync message deletion:', error);
-    }
+    // Deletion is local only. It used to be broadcast to every peer with the
+    // chat id attached (linkable metadata), and no peer ever applied it.
   }, [activeChatId, chats]);
 
   const handleForwardMessage = useCallback((message: Message, targetChatId: string) => {
@@ -1709,7 +1705,7 @@ const App: React.FC = () => {
                 onClearChatHistory={handleClearChatHistory}
                 onClose={isMobile ? () => handleChatSelect(null) : undefined}
                 className={isMobile ? 'flex-1' : ''}
-                nostrRecipient={activeChat?.participant.id.startsWith('nostr-') ? activeChat.participant.id.replace('nostr-', '') : undefined}
+                nostrRecipient={activeChat?.participant.id || undefined /* resolved to a verified pubkey in hybridMesh; non-pubkey ids (bots) send nothing */}
               />
             )}
           </>
