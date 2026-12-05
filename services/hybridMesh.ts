@@ -583,7 +583,8 @@ class HybridMeshService {
       if (typeof content === 'string' && content.startsWith('{')) {
         const parsed = JSON.parse(content);
         if (parsed.type === 'buzz_item') {
-          window.dispatchEvent(new CustomEvent('meshBuzzItem', { detail: { ...parsed.data, fromMesh: true } }));
+          // senderPubkey is the verified signer; posts never self-attribute.
+          window.dispatchEvent(new CustomEvent('meshBuzzItem', { detail: { ...parsed.data, fromMesh: true, senderPubkey: from } }));
         }
       }
     } catch {}
@@ -1314,8 +1315,9 @@ class HybridMeshService {
           }
 
           if (inner.type === 'buzz_item') {
+            // senderPubkey is the verified signer; posts never self-attribute.
             window.dispatchEvent(new CustomEvent('meshBuzzItem', {
-              detail: inner.data
+              detail: { ...inner.data, senderPubkey }
             }));
             return;
           }
